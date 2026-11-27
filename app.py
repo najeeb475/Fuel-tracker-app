@@ -41,7 +41,7 @@ VARIANCE_LABELS = {
 }
 
 COOKIE_TTL_SECONDS = 30 * 24 * 60 * 60
-APP_VERSION = "2026-11-26 current-cycle dashboard and CPD validation queue"
+APP_VERSION = "2026-11-27 current-cycle and all-cycle dashboards with CPD validation queue"
 LITRES_PER_MT = 1960  # 1 Metric Ton of fuel = 1,960 litres
 CPD_QUEUE_PENDING = "Pending"
 CPD_QUEUE_CHECKED = "Checked"
@@ -1528,6 +1528,113 @@ def fmt_date_cols(df, columns):
     return out
 
 
+def add_supply_total_columns(df):
+    out = df.copy()
+    if "Total QTY Supplied" not in out.columns:
+        out["Total QTY Supplied"] = (
+            num_col(out, "QTY supplied Tank 1") + num_col(out, "QTY supplied Tank 2")
+        )
+    out["Total QTY Supplied (MT)"] = (
+        pd.to_numeric(out["Total QTY Supplied"], errors="coerce").fillna(0.0) / LITRES_PER_MT
+    )
+    return out
+
+
+def build_cycle_supply_summary(df):
+    if df.empty:
+        return pd.DataFrame()
+    out = add_supply_total_columns(df)
+    if "Supply Cycle" not in out.columns:
+        out["Supply Cycle"], out["__cycle_sort__"] = supply_cycle_parts(
+            get_col(out, "Supply Date"), get_col(out, "Type of supply")
+        )
+    elif "__cycle_sort__" not in out.columns:
+        _, out["__cycle_sort__"] = supply_cycle_parts(
+            get_col(out, "Supply Date"), get_col(out, "Type of supply")
+        )
+    out = out.dropna(subset=["Supply Cycle"])
+    if out.empty:
+        return pd.DataFrame()
+    summary = (
+        out.groupby(["Supply Cycle", "__cycle_sort__"], dropna=False)
+        .agg(
+            Sites=("Site ID", "nunique"),
+            **{
+                "Supply Records": ("Supply Date", "count"),
+                "First Supply": ("Supply Date", "min"),
+                "Last Supply": ("Supply Date", "max"),
+                "Total Supplied (L)": ("Total QTY Supplied", "sum"),
+                "Total Supplied (MT)": ("Total QTY Supplied (MT)", "sum"),
+            },
+        )
+        .reset_index()
+        .sort_values("__cycle_sort__", ascending=False)
+        .drop(columns="__cycle_sort__")
+    )
+    summary["Total Supplied (L)"] = summary["Total Supplied (L)"].round(2)
+    summary["Total Supplied (MT)"] = summary["Total Supplied (MT)"].round(2)
+    return fmt_date_cols(summary, ["First Supply", "Last Supply"]).reset_index(drop=True)
+
+
+def build_site_supply_totals(df):
+    if df.empty:
+        return pd.DataFrame()
+    out = add_supply_total_columns(df)
+    aggregations = {
+        "Supply Cycles": ("Supply Cycle", "nunique"),
+        "Supply Records": ("Supply Date", "count"),
+        "First Supply": ("Supply Date", "min"),
+        "Last Supply": ("Supply Date", "max"),
+        "Total Supplied (L)": ("Total QTY Supplied", "sum"),
+        "Total Supplied (MT)": ("Total QTY Supplied (MT)", "sum"),
+    }
+    for column in ("Region", "Cluster", "Zones", "Type of supply"):
+        if column in out.columns:
+            aggregations[column] = (column, "last")
+    totals = (
+        out.sort_values("Supply Date")
+        .groupby("Site ID", dropna=False)
+        .agg(**aggregations)
+        .reset_index()
+        .sort_values("Total Supplied (L)", ascending=False)
+    )
+    totals["Total Supplied (L)"] = totals["Total Supplied (L)"].round(2)
+    totals["Total Supplied (MT)"] = totals["Total Supplied (MT)"].round(2)
+    return fmt_date_cols(totals, ["First Supply", "Last Supply"]).reset_index(drop=True)
+
+
+def prepare_all_cycle_supply_export(df, is_admin):
+    source = add_supply_total_columns(df)
+    if is_admin and {"doc_id", "CPD Review Status"} <= set(source.columns):
+        source["CPD Validation Queue"] = source["CPD Review Status"].fillna("")
+    site_totals = build_site_supply_totals(source)
+    drop_cols = ["_status_key", "__cycle_sort__", "doc_id"]
+    if not is_admin:
+        # Team downloads must not expose the Admin-only CPD audit fields.
+        drop_cols.extend(column for column in source.columns if "cpd" in column.lower())
+    out = fmt_date_cols(source, ["Supply Date", "Prev_Supply_Date"]).drop(
+        columns=drop_cols, errors="ignore"
+    )
+    out = out.rename(columns={
+        "Estimated CPD": "CPD Calculated (This Supply)",
+        "Prev_Supply_Date": "Previous Supply Date",
+        "Days_Diff": "Days Since Previous Supply",
+        "Approved CPD (Effective)": "Approved CPD Used",
+        "CPD Reason": "CPD Not Calculated Because",
+    })
+    if not site_totals.empty and "Site ID" in out.columns:
+        total_l = out["Site ID"].map(site_totals.set_index("Site ID")["Total Supplied (L)"])
+        out["All-Cycle Site Total (L)"] = total_l.round(2)
+        out["All-Cycle Site Total (MT)"] = (total_l / LITRES_PER_MT).round(2)
+        columns = list(out.columns)
+        insert_at = columns.index("Site ID") + 1
+        for offset, column in enumerate(("All-Cycle Site Total (L)", "All-Cycle Site Total (MT)")):
+            columns.remove(column)
+            columns.insert(insert_at + offset, column)
+        out = out[columns]
+    return out
+
+
 def cohort_comparison(sites_df, recent_days):
     if sites_df.empty:
         return pd.DataFrame()
@@ -1693,8 +1800,10 @@ def render_cpd_validation_queue():
 role = st.session_state.role
 is_admin = role == "Admin"
 
-dashboard_tab, validation_tab = st.tabs(["📊 Dashboard", "✅ CPD Validation Queue"])
-with dashboard_tab:
+current_dashboard_tab, total_dashboard_tab, validation_tab = st.tabs(
+    ["📊 Current Cycle Dashboard", "📈 All Cycles Total", "✅ CPD Validation Queue"]
+)
+with current_dashboard_tab:
     if not df_math.empty:
         st.divider()
     
@@ -1814,7 +1923,7 @@ with dashboard_tab:
             st.warning("No data found for the selected filters.")
         else:
             st.info(f"Showing supply data for **{selected_cycle} only**. Earlier cycles are excluded from this dashboard.")
-            st.subheader(f"📊 Summary Dashboard — {selected_cycle}")
+            st.subheader(f"📊 Current Cycle Dashboard — {selected_cycle}")
             sites_supplied = filtered_math_df.loc[filtered_math_df["Total QTY Supplied"] > 0, "Site ID"].nunique()
             total_supplied = float(filtered_math_df["Total QTY Supplied"].sum())
             total_supplied_mt = total_supplied / LITRES_PER_MT
@@ -2258,7 +2367,9 @@ with dashboard_tab:
                 )
                 drop_cols = ["_status_key", "__cycle_sort__", "doc_id"]
                 if not is_admin:
-                    drop_cols.append("Approved CPD")
+                    drop_cols.extend(
+                        column for column in filtered_math_df.columns if "cpd" in column.lower()
+                    )
                 export_supply_df = fmt_date_cols(
                     filtered_math_df, ["Supply Date", "Prev_Supply_Date"]
                 ).drop(columns=drop_cols, errors="ignore").copy()
@@ -2480,6 +2591,178 @@ with dashboard_tab:
     
     else:
         st.info("👆 Database is empty. Use the sidebar to upload an Excel file or add manual entries!")
+
+with total_dashboard_tab:
+    if df_math.empty:
+        st.info("👆 Database is empty. Add supply records to build the all-cycle dashboard.")
+    else:
+        st.divider()
+        st.subheader("📈 All Cycles Total Dashboard")
+        st.caption(
+            "This dashboard includes every recorded supply cycle. Use the filters to narrow the period, "
+            "region, cluster, zone, supply type or site; the download keeps all cycles by default."
+        )
+
+        total_source = add_supply_total_columns(df_math)
+        total_dates = total_source["Supply Date"].dropna()
+        if not total_dates.empty:
+            total_min_date = total_dates.min().date()
+            total_max_date = total_dates.max().date()
+        else:
+            total_min_date = date.today().replace(day=1)
+            total_max_date = date.today()
+
+        with st.expander("Filter all-cycle dashboard", expanded=False):
+            total_start_date = st.date_input(
+                "Start Date", value=total_min_date, min_value=total_min_date,
+                max_value=total_max_date, key="total_dashboard_start_date",
+            )
+            total_end_date = st.date_input(
+                "End Date", value=total_max_date, min_value=total_min_date,
+                max_value=total_max_date, key="total_dashboard_end_date",
+            )
+
+            def total_unique_options(column):
+                if column in total_source.columns:
+                    return sorted(str(value) for value in total_source[column].dropna().unique())
+                return []
+
+            total_filter_map = {}
+            for column, label, key in (
+                ("Region", "Region", "total_dashboard_region"),
+                ("Cluster", "Cluster", "total_dashboard_cluster"),
+                ("Zones", "Zones", "total_dashboard_zone"),
+                ("Type of supply", "Type of Supply", "total_dashboard_supply_type"),
+                ("Site ID", "Site ID", "total_dashboard_site"),
+            ):
+                options = total_unique_options(column)
+                if options:
+                    total_filter_map[column] = st.multiselect(
+                        label, options, default=options, key=key
+                    )
+
+        total_mask = in_window(total_source, "Supply Date", total_start_date, total_end_date)
+        for column, values in total_filter_map.items():
+            total_mask = apply_eq(total_mask, total_source, column, values)
+        total_filtered = total_source[total_mask].copy()
+        if not total_filtered.empty:
+            total_filtered = total_filtered.sort_values(["Site ID", "Supply Date"])
+
+        if is_admin and not df_waybills.empty and "Trip Start Date" in df_waybills.columns:
+            total_waybills = df_waybills[
+                in_window(df_waybills, "Trip Start Date", total_start_date, total_end_date)
+            ].copy()
+        else:
+            total_waybills = pd.DataFrame()
+
+        if total_filtered.empty:
+            st.warning("No supply data found for the selected total-dashboard filters.")
+        else:
+            total_sites = int(total_filtered["Site ID"].nunique())
+            total_records = int(len(total_filtered))
+            total_cycles = int(total_filtered["Supply Cycle"].nunique())
+            total_supplied = float(total_filtered["Total QTY Supplied"].sum())
+            total_supplied_mt = total_supplied / LITRES_PER_MT
+
+            metric_columns = st.columns(6 if is_admin else 5)
+            metric_columns[0].metric("Sites (All Cycles)", total_sites)
+            metric_columns[1].metric("Total Supply Records", total_records)
+            metric_columns[2].metric("Total Supply Cycles", total_cycles)
+            metric_columns[3].metric("Total Fuel Supplied (L)", f"{total_supplied:,.2f} L")
+            metric_columns[4].metric(
+                "Total Fuel Supplied (MT)", f"{total_supplied_mt:,.2f} MT",
+                help=f"Litres ÷ {LITRES_PER_MT:,}",
+            )
+            if is_admin:
+                metric_columns[5].metric("Waybills in Total Window", len(total_waybills))
+            else:
+                st.caption(
+                    "Team access includes total supply records for every cycle. "
+                    "Consumption, CPD, projection and variance analysis remain Admin-only."
+                )
+
+            cycle_summary = build_cycle_supply_summary(total_filtered)
+            st.markdown("---")
+            st.subheader("📅 Supply Totals by Cycle")
+            if cycle_summary.empty:
+                st.info("No cycle labels are available for the selected records.")
+            else:
+                st.dataframe(cycle_summary, use_container_width=True, hide_index=True)
+                total_chart_unit = st.radio(
+                    "Cycle chart unit", ["Litres (L)", "Metric Tonnes (MT)"],
+                    horizontal=True, key="total_dashboard_chart_unit",
+                )
+                total_chart_column = (
+                    "Total Supplied (L)" if total_chart_unit.startswith("Litres")
+                    else "Total Supplied (MT)"
+                )
+                st.bar_chart(
+                    cycle_summary.set_index("Supply Cycle")[total_chart_column],
+                    use_container_width=True,
+                )
+
+            site_totals = build_site_supply_totals(total_filtered)
+            st.markdown("---")
+            st.subheader("📍 All-Cycle Totals by Site")
+            if site_totals.empty:
+                st.info("No site totals are available for the selected records.")
+            else:
+                st.dataframe(site_totals, use_container_width=True, hide_index=True)
+
+            st.markdown("---")
+            st.subheader("📥 Download Complete Supply History")
+            st.write(
+                "Available to both Admin and Team logins. 'Site Supplies' contains one row per supply "
+                "across the selected cycles; 'Cycle Totals' and 'Site Totals (All Cycles)' provide summaries."
+            )
+            if not is_admin:
+                st.caption("Team downloads exclude Admin-only CPD and consumption fields.")
+
+            export_supply_df = prepare_all_cycle_supply_export(total_filtered, is_admin)
+            output_total = io.BytesIO()
+            with pd.ExcelWriter(output_total, engine="openpyxl") as writer:
+                export_supply_df.to_excel(writer, index=False, sheet_name="Site Supplies")
+                if not cycle_summary.empty:
+                    cycle_summary.to_excel(writer, index=False, sheet_name="Cycle Totals")
+                if not site_totals.empty:
+                    site_totals.to_excel(writer, index=False, sheet_name="Site Totals (All Cycles)")
+                if is_admin:
+                    export_queue_df = build_cpd_validation_queue(
+                        total_filtered, include_checked=True
+                    )
+                    export_queue_df = fmt_date_cols(
+                        export_queue_df.rename(columns={"doc_id": "Supply Record ID"}).drop(
+                            columns=["doc_id"], errors="ignore"
+                        ),
+                        ["Queue Date", "Updated At", "Supply Date"],
+                    )
+                    if export_queue_df.empty:
+                        export_queue_df = pd.DataFrame(columns=[
+                            "CPD Validation Queue", "Queue Date", "Updated At", "Site ID", "Supply Cycle",
+                            "Supply Date", "Previous CPD", "Updated CPD", "CPD Change", "Update Source",
+                            "Updated By", "Review Status", "Validation Note", "Supply Record ID",
+                        ])
+                    export_queue_df.to_excel(
+                        writer, index=False, sheet_name="CPD Validation Queue"
+                    )
+                pd.DataFrame({
+                    "Item": [
+                        "App version", "Report generated", "Date range", "Dashboard scope", "Role",
+                        "Litres per MT", "Supply cycle basis",
+                    ],
+                    "Value": [
+                        APP_VERSION, datetime.now().strftime("%Y-%m-%d %H:%M"),
+                        f"{total_start_date} to {total_end_date}", "All cycles", role, LITRES_PER_MT,
+                        "Month in 'Type of supply' (e.g. Oct 3rd Supply)",
+                    ],
+                }).to_excel(writer, index=False, sheet_name="Report Info")
+
+            st.download_button(
+                label="📥 Download All-Cycle Supply Data (.xlsx)",
+                data=output_total.getvalue(),
+                file_name=f"all_cycle_supplies_{total_start_date}_to_{total_end_date}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
 
 with validation_tab:
     if is_admin:
