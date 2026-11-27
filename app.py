@@ -41,8 +41,14 @@ VARIANCE_LABELS = {
 }
 
 COOKIE_TTL_SECONDS = 30 * 24 * 60 * 60
-APP_VERSION = "2026-11-10d duplicate-delivery collapse (CPD fix)"
+APP_VERSION = "2026-11-26 current-cycle dashboard and CPD validation queue"
 LITRES_PER_MT = 1960  # 1 Metric Ton of fuel = 1,960 litres
+CPD_QUEUE_PENDING = "Pending"
+CPD_QUEUE_CHECKED = "Checked"
+CPD_UPDATE_SOURCES = (
+    "Manual Entry", "Single Record Edit", "Bulk Edit", "Approved CPD Upload",
+    "Site CPD Update", "Validation Queue Correction",
+)
 SUPPLY_NUM_COLS = [
     "Qty before supply Tank 1",
     "QTY supplied Tank 1",
@@ -148,6 +154,79 @@ def supply_upsert_key(site_id, supply_day, type_value, cycle_label):
     if type_text and type_text != "nan" and pd.notna(cycle_label):
         return (str(site_id), str(cycle_label), type_text, day)
     return (str(site_id), "date", day, day)
+
+
+def cpd_change_payload(previous_cpd, new_cpd, source, note=""):
+    previous = safe_float(previous_cpd)
+    updated = safe_float(new_cpd)
+    return {
+        "Approved CPD": updated,
+        "CPD Previous Value": previous,
+        "CPD Updated At": datetime.now(timezone.utc).replace(tzinfo=None),
+        "CPD Updated By": str(st.session_state.get("role", "Admin")),
+        "CPD Update Source": str(source),
+        "CPD Review Status": CPD_QUEUE_PENDING,
+        "CPD Validation Note": str(note or "").strip(),
+        "CPD Checked At": None,
+        "CPD Checked By": "",
+    }
+
+
+def add_cpd_update_to_batch(batch, doc_id, previous_cpd, new_cpd, source, note=""):
+    previous = safe_float(previous_cpd)
+    updated = safe_float(new_cpd)
+    if updated < 0 or abs(updated - previous) < 1e-9:
+        return False
+    batch.update(
+        db.collection("supplies").document(str(doc_id)),
+        cpd_change_payload(previous, updated, source, note),
+    )
+    return True
+
+
+def build_cpd_validation_queue(base_df, update_date=None, cycle_label=None, include_checked=True):
+    if base_df.empty or "CPD Updated At" not in base_df.columns:
+        return pd.DataFrame()
+
+    queue = base_df.copy()
+    queue["CPD Updated At"] = to_date_column(queue["CPD Updated At"])
+    queue = queue[queue["CPD Updated At"].notna()].copy()
+    if update_date is not None:
+        wanted_day = pd.Timestamp(update_date).date()
+        queue = queue[queue["CPD Updated At"].dt.date == wanted_day].copy()
+    if cycle_label:
+        if "Supply Cycle" not in queue.columns:
+            queue["Supply Cycle"], _ = supply_cycle_parts(
+                get_col(queue, "Supply Date"), get_col(queue, "Type of supply")
+            )
+        queue = queue[queue["Supply Cycle"] == cycle_label].copy()
+    if not include_checked:
+        queue = queue[queue.get("CPD Review Status", CPD_QUEUE_PENDING) != CPD_QUEUE_CHECKED].copy()
+    if queue.empty:
+        return pd.DataFrame()
+
+    queue["Review Status"] = get_col(queue, "CPD Review Status", CPD_QUEUE_PENDING).fillna(CPD_QUEUE_PENDING)
+    queue["CPD Validation Queue"] = np.where(
+        queue["Review Status"] == CPD_QUEUE_CHECKED, CPD_QUEUE_CHECKED, CPD_QUEUE_PENDING
+    )
+    queue["Previous CPD"] = pd.to_numeric(get_col(queue, "CPD Previous Value", 0.0), errors="coerce").fillna(0.0)
+    queue["Updated CPD"] = pd.to_numeric(get_col(queue, "Approved CPD", 0.0), errors="coerce").fillna(0.0)
+    queue["CPD Change"] = queue["Updated CPD"] - queue["Previous CPD"]
+    queue["Queue Date"] = queue["CPD Updated At"].dt.normalize()
+    queue["Updated At"] = queue["CPD Updated At"]
+    queue["Update Source"] = get_col(queue, "CPD Update Source", "").fillna("")
+    queue["Updated By"] = get_col(queue, "CPD Updated By", "").fillna("")
+    queue["Validation Note"] = get_col(queue, "CPD Validation Note", "").fillna("")
+
+    columns = [
+        "CPD Validation Queue", "Queue Date", "Updated At", "Site ID", "Region", "Cluster", "Zones",
+        "Supply Cycle", "Supply Date", "Previous CPD", "Updated CPD", "CPD Change",
+        "Update Source", "Updated By", "Review Status", "Validation Note", "doc_id",
+    ]
+    queue = queue[[c for c in columns if c in queue.columns]].sort_values(
+        ["Site ID", "Supply Date"], kind="stable"
+    )
+    return queue.reset_index(drop=True)
 
 
 def get_col(df, name, fill=np.nan):
@@ -288,8 +367,8 @@ def verify_admin_password(password):
 
     # Nothing stored yet: accept the secrets password once, then keep only a
     # salted hash so the password can be changed from inside the app.
-    initial = str(secret("admin_password", "admin123"))
-    if not hmac.compare_digest(password.encode("utf-8"), initial.encode("utf-8")):
+    initial = str(secret("admin_password", "") or "")
+    if not initial or not hmac.compare_digest(password.encode("utf-8"), initial.encode("utf-8")):
         return False
     try:
         save_admin_password(password)
@@ -323,7 +402,7 @@ if "logged_in" not in st.session_state or not st.session_state.logged_in:
         st.write("Full access to analytics, editing, and database management.")
         password = st.text_input("Enter Admin Password", type="password")
         st.caption(
-            "First login uses the admin_password from Streamlit secrets (or the built-in default). "
+            "First login uses the admin_password from Streamlit secrets. "
             "After logging in you can set your own under Admin Controls → Change Admin Password."
         )
         if st.button("Login as Admin"):
@@ -476,11 +555,34 @@ if db:
             f"⚠️ {dropped_supply_rows} supply rows skipped (missing/invalid Site ID or Supply Date)."
         )
 
+if not df_math.empty:
+    df_math["Supply Cycle"], df_math["__cycle_sort__"] = supply_cycle_parts(
+        get_col(df_math, "Supply Date"), get_col(df_math, "Type of supply")
+    )
+if not df_raw.empty:
+    df_raw["Supply Cycle"], df_raw["__cycle_sort__"] = supply_cycle_parts(
+        get_col(df_raw, "Supply Date"), get_col(df_raw, "Type of supply")
+    )
+
+cycle_options = []
+if not df_math.empty and "Supply Cycle" in df_math.columns:
+    cycle_options = (
+        df_math[["Supply Cycle", "__cycle_sort__"]]
+        .dropna(subset=["Supply Cycle"])
+        .drop_duplicates("Supply Cycle")
+        .sort_values("__cycle_sort__", ascending=False)["Supply Cycle"]
+        .tolist()
+    )
+latest_cycle = cycle_options[0] if cycle_options else None
+
 # ---------- 4. DATA INPUT (Role-Based) ----------
 st.sidebar.header("📥 Data Input")
 
 if st.session_state.role == "Admin":
-    input_options = ("Manual Entry", "Edit Single Record", "Bulk Edit (Spreadsheet)", "Upload Excel File")
+    input_options = (
+        "Manual Entry", "Update Site CPD", "Upload Approved CPDs", "Edit Single Record",
+        "Bulk Edit (Spreadsheet)", "Upload Excel File",
+    )
 else:
     input_options = ("Manual Entry", "Upload Excel File")
 
@@ -489,6 +591,7 @@ input_method = st.sidebar.radio("How would you like to input data?", input_optio
 if input_method == "Manual Entry":
     st.sidebar.subheader("Enter Supply Details")
     with st.sidebar.form("manual_entry_form"):
+        site_default_cpd = 0.0
         if not df_raw.empty and "Site ID" in df_raw.columns:
             existing_sites = sorted({s for s in df_raw["Site ID"].astype(str) if not is_blank_site(s)})
             site_choice = st.selectbox(
@@ -505,6 +608,9 @@ if input_method == "Manual Entry":
                 site_df = df_raw[df_raw["Site ID"] == str(site_id)]
                 if not site_df.empty:
                     last_record = site_df.sort_values("Supply Date").iloc[-1]
+                    known_cpd = pd.to_numeric(site_df.get("Approved CPD"), errors="coerce").fillna(0.0)
+                    known_cpd = known_cpd[known_cpd > 0]
+                    site_default_cpd = float(known_cpd.iloc[-1]) if not known_cpd.empty else 0.0
                     region = str(last_record.get("Region", "") or "")
                     cluster = str(last_record.get("Cluster", "") or "")
                     zone = str(last_record.get("Zones", "A1") or "A1")
@@ -525,7 +631,9 @@ if input_method == "Manual Entry":
             qty_supplied_t2 = st.number_input("QTY supplied Tank 2", min_value=0.0, format="%.2f")
         with col2:
             if st.session_state.role == "Admin":
-                approved_cpd = st.number_input("Approved CPD", min_value=0.0, format="%.2f")
+                approved_cpd = st.number_input(
+                    "Approved CPD", value=site_default_cpd, min_value=0.0, format="%.2f"
+                )
             else:
                 approved_cpd = 0.0
             supply_date = st.date_input("Supply Date")
@@ -553,6 +661,7 @@ if input_method == "Manual Entry":
                     "Type of supply": str(supply_type).strip(),
                 }
                 existing_id = None
+                existing_cpd = 0.0
                 if not df_raw.empty and {"Site ID", "Supply Date", "doc_id"} <= set(df_raw.columns):
                     raw_types = df_raw["Type of supply"] if "Type of supply" in df_raw.columns else pd.Series("", index=df_raw.index)
                     raw_cycles, _ = supply_cycle_parts(df_raw["Supply Date"], raw_types)
@@ -570,18 +679,210 @@ if input_method == "Manual Entry":
                     ):
                         if pd.notnull(day) and supply_upsert_key(site, day, type_value, cycle) == wanted:
                             existing_id = doc
+                            existing_cpd = safe_float(
+                                df_raw.loc[df_raw["doc_id"] == doc].iloc[0].get("Approved CPD", 0.0)
+                            )
                             break
 
                 if existing_id:
                     if st.session_state.role != "Admin":
                         # Team may correct quantities but not the approved target.
                         record.pop("Approved CPD", None)
+                    elif abs(safe_float(approved_cpd) - existing_cpd) > 1e-9:
+                        record.update(cpd_change_payload(existing_cpd, approved_cpd, "Manual Entry"))
                     db.collection("supplies").document(str(existing_id)).update(record)
                     st.success("✅ This site already has a supply on this date with this supply type — it was updated, no duplicate created.")
                 else:
+                    if st.session_state.role == "Admin" and safe_float(approved_cpd) > 0:
+                        record.update(cpd_change_payload(0.0, approved_cpd, "Manual Entry"))
                     db.collection("supplies").add(record)
                     st.success("✅ Saved successfully!")
                 st.rerun()
+
+elif input_method == "Update Site CPD":
+    st.sidebar.subheader("🎯 Update Approved CPD for One Site")
+    if df_math.empty or "Site ID" not in df_math.columns:
+        st.sidebar.warning("No supply data available.")
+    else:
+        cpd_cycle = st.sidebar.selectbox(
+            "Supply cycle", cycle_options,
+            index=cycle_options.index(latest_cycle) if latest_cycle in cycle_options else 0,
+        )
+        all_sites = sorted(df_math["Site ID"].astype(str).unique().tolist())
+        cpd_site = st.sidebar.selectbox("Site ID", all_sites)
+        site_history = df_math[df_math["Site ID"].astype(str) == str(cpd_site)].sort_values("Supply Date")
+        known_cpd = pd.to_numeric(site_history.get("Approved CPD"), errors="coerce").fillna(0.0)
+        known_cpd = known_cpd[known_cpd > 0]
+        current_site_cpd = float(known_cpd.iloc[-1]) if not known_cpd.empty else 0.0
+        target_rows = site_history[site_history["Supply Cycle"] == cpd_cycle]
+        if target_rows.empty:
+            target_rows = site_history.tail(1)
+            st.sidebar.caption(
+                "This site has no supply in the selected cycle; its latest record will be updated."
+            )
+        else:
+            st.sidebar.caption(
+                f"Updates all {len(target_rows)} {cpd_site} supply record(s) in {cpd_cycle}. "
+                "Earlier cycles stay unchanged."
+            )
+        with st.sidebar.form("site_cpd_form"):
+            new_site_cpd = st.number_input(
+                "New Approved CPD", value=current_site_cpd, min_value=0.0, format="%.2f"
+            )
+            cpd_note = st.text_input("Reason / note (optional)")
+            save_site_cpd = st.form_submit_button("💾 Update Site CPD", type="primary")
+        if save_site_cpd:
+            if not db:
+                st.sidebar.error("Database not connected.")
+            elif new_site_cpd <= 0:
+                st.sidebar.error("Approved CPD must be greater than zero.")
+            else:
+                try:
+                    batch = db.batch()
+                    changed = 0
+                    for _, row in target_rows.iterrows():
+                        changed += int(add_cpd_update_to_batch(
+                            batch, row["doc_id"], row.get("Approved CPD", 0.0),
+                            new_site_cpd, "Site CPD Update", cpd_note,
+                        ))
+                    if changed:
+                        batch.commit()
+                        st.sidebar.success(
+                            f"✅ Updated {cpd_site} to {new_site_cpd:,.2f} L/day "
+                            f"in {changed} record(s). Added to the validation queue."
+                        )
+                    else:
+                        st.sidebar.info("That CPD is already set for the selected record(s).")
+                    st.rerun()
+                except Exception as e:
+                    st.sidebar.error(f"Could not update CPD: {e}")
+
+elif input_method == "Upload Approved CPDs":
+    st.sidebar.subheader("📤 Upload Approved CPDs")
+    st.sidebar.caption(
+        "Excel or CSV with 'Site ID' and 'Approved CPD' columns. The selected cycle is updated; "
+        "sites without a supply in that cycle use their latest record."
+    )
+    cpd_upload_cycle = st.sidebar.selectbox(
+        "Supply cycle", cycle_options,
+        index=cycle_options.index(latest_cycle) if latest_cycle in cycle_options else 0,
+    ) if cycle_options else None
+    cpd_upload_note = st.sidebar.text_input("Reason / note for this upload (optional)")
+    cpd_file = st.sidebar.file_uploader(
+        "Choose approved CPD Excel or CSV", type=["xlsx", "csv"]
+    )
+    if cpd_file is not None:
+        st.sidebar.success(f"✅ '{cpd_file.name}' is ready.")
+        if st.sidebar.button("🚀 Upload Approved CPDs", type="primary"):
+            file_to_process = cpd_file
+            if not db:
+                st.sidebar.error("Database not connected.")
+            elif df_math.empty or not cpd_upload_cycle:
+                st.sidebar.error("No supply records are available to update.")
+            else:
+                try:
+                    file_to_process.seek(0)
+                    if file_to_process.name.lower().endswith(".csv"):
+                        cpd_upload_df = pd.read_csv(file_to_process)
+                    else:
+                        cpd_upload_df = pd.read_excel(file_to_process)
+                    cpd_upload_df.columns = [str(c).strip() for c in cpd_upload_df.columns]
+
+                    def cpd_upload_col(keywords):
+                        for col in cpd_upload_df.columns:
+                            normalized = str(col).lower().strip()
+                            if all(keyword in normalized for keyword in keywords):
+                                return col
+                        return None
+
+                    site_col = next(
+                        (col for col in cpd_upload_df.columns
+                         if re.sub(r"[^a-z0-9]", "", str(col).lower()) in {"site", "siteid"}),
+                        None,
+                    )
+                    site_col = site_col or cpd_upload_col(["site", "id"])
+                    value_col = cpd_upload_col(["approved", "cpd"]) or cpd_upload_col(["cpd"])
+                    note_col = cpd_upload_col(["note"]) or cpd_upload_col(["reason"])
+                    if not site_col or not value_col:
+                        raise ValueError("The file must include Site ID and Approved CPD columns.")
+                    cpd_upload_df = cpd_upload_df.rename(columns={
+                        site_col: "Site ID", value_col: "Approved CPD",
+                    })
+                    if note_col:
+                        cpd_upload_df = cpd_upload_df.rename(columns={note_col: "Note"})
+                    cpd_upload_df["Site ID"] = cpd_upload_df["Site ID"].astype(str).str.strip()
+                    cpd_upload_df["Approved CPD"] = cpd_upload_df["Approved CPD"].apply(clean_numeric)
+                    cpd_upload_df = cpd_upload_df[
+                        ~cpd_upload_df["Site ID"].apply(is_blank_site)
+                        & (cpd_upload_df["Approved CPD"] > 0)
+                    ].copy()
+                    if cpd_upload_df.empty:
+                        raise ValueError("No valid Site ID and positive Approved CPD rows were found.")
+                    duplicate_sites = int(cpd_upload_df["Site ID"].duplicated().sum())
+                    cpd_upload_df = cpd_upload_df.drop_duplicates("Site ID", keep="last")
+
+                    known_sites = set(df_math["Site ID"].astype(str))
+                    matched = cpd_upload_df[cpd_upload_df["Site ID"].isin(known_sites)]
+                    unmatched_sites = sorted(set(cpd_upload_df["Site ID"]) - known_sites)
+                    if matched.empty:
+                        raise ValueError("None of the uploaded Site IDs exist in the supply database.")
+
+                    batch = db.batch()
+                    pending = 0
+                    changed_records = 0
+                    changed_sites = 0
+                    for _, upload_row in matched.iterrows():
+                        site_id = upload_row["Site ID"]
+                        site_history = df_math[df_math["Site ID"].astype(str) == site_id].sort_values("Supply Date")
+                        target_rows = site_history[site_history["Supply Cycle"] == cpd_upload_cycle]
+                        if target_rows.empty:
+                            target_rows = site_history.tail(1)
+                        row_note = str(upload_row.get("Note", "") or "").strip() or cpd_upload_note
+                        site_changed = 0
+                        for _, target_row in target_rows.iterrows():
+                            changed = add_cpd_update_to_batch(
+                                batch, target_row["doc_id"], target_row.get("Approved CPD", 0.0),
+                                upload_row["Approved CPD"], "Approved CPD Upload", row_note,
+                            )
+                            site_changed += int(changed)
+                            if changed:
+                                pending += 1
+                                if pending >= 400:
+                                    batch.commit()
+                                    batch = db.batch()
+                                    pending = 0
+                        changed_records += site_changed
+                        changed_sites += int(site_changed > 0)
+                    if pending:
+                        batch.commit()
+                    st.sidebar.success(
+                        f"✅ Updated {changed_sites} site(s) and {changed_records} supply record(s). "
+                        "Changes are available in the CPD Validation Queue."
+                    )
+                    if duplicate_sites:
+                        st.sidebar.info(f"ℹ️ Kept the last row for {duplicate_sites} duplicate Site ID(s).")
+                    if unmatched_sites:
+                        st.sidebar.warning(
+                            f"⚠️ Skipped {len(unmatched_sites)} unknown Site ID(s): "
+                            + ", ".join(unmatched_sites[:10])
+                        )
+                    st.rerun()
+                except Exception as e:
+                    st.sidebar.error(f"❌ CPD upload failed: {e}")
+
+    template_df = pd.DataFrame({
+        "Site ID": ["SITE-001", "SITE-002"],
+        "Approved CPD": [125.50, 98.00],
+        "Note": ["Approved daily target", "Approved daily target"],
+    })
+    template_output = io.BytesIO()
+    template_df.to_excel(template_output, index=False, engine="openpyxl")
+    st.download_button(
+        "📥 Download Approved CPD Upload Template",
+        data=template_output.getvalue(),
+        file_name="approved_cpd_upload_template.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
 
 elif input_method == "Edit Single Record":
     st.sidebar.subheader("✏️ Edit / Update Single Record")
@@ -614,15 +915,21 @@ elif input_method == "Edit Single Record":
             if not db:
                 st.sidebar.error("Database not connected.")
             elif save_changes:
-                db.collection("supplies").document(doc_id).update({
-                    "Approved CPD": float(new_cpd),
+                update_data = {
                     "Qty before supply Tank 1": float(new_q_b_t1),
                     "QTY supplied Tank 1": float(new_q_s_t1),
                     "Qty before supply Tank 2": float(new_q_b_t2),
                     "QTY supplied Tank 2": float(new_q_s_t2),
                     "Bobtail number": str(new_bobtail),
                     "Type of supply": str(new_type),
-                })
+                }
+                batch = db.batch()
+                batch.update(db.collection("supplies").document(doc_id), update_data)
+                add_cpd_update_to_batch(
+                    batch, doc_id, row_data.get("Approved CPD", 0.0),
+                    new_cpd, "Single Record Edit",
+                )
+                batch.commit()
                 st.sidebar.success("✅ Record updated!")
                 st.rerun()
             elif delete_record:
@@ -663,12 +970,20 @@ elif input_method == "Bulk Edit (Spreadsheet)":
                         doc_id = bulk_df.loc[idx, "doc_id"]
                         update_data = {}
                         for col in editable_cols:
+                            if col == "Approved CPD":
+                                continue
                             val = edited_df.loc[idx, col]
                             if col in numeric_edit:
                                 update_data[col] = clean_numeric(val)
                             else:
                                 update_data[col] = "" if pd.isnull(val) else str(val)
-                        batch.update(db.collection("supplies").document(doc_id), update_data)
+                        if update_data:
+                            batch.update(db.collection("supplies").document(doc_id), update_data)
+                        if "Approved CPD" in editable_cols:
+                            add_cpd_update_to_batch(
+                                batch, doc_id, bulk_df.loc[idx, "Approved CPD"],
+                                edited_df.loc[idx, "Approved CPD"], "Bulk Edit",
+                            )
                         count += 1
                         if count % 400 == 0:
                             batch.commit()
@@ -743,6 +1058,7 @@ elif input_method == "Upload Excel File":
                         if found:
                             rename_map[found] = target
                     temp_df.rename(columns=rename_map, inplace=True)
+                    has_approved_cpd = "Approved CPD" in temp_df.columns
 
                     for col in ["Site ID", "Region", "Cluster", "Bobtail number"]:
                         if col not in temp_df.columns:
@@ -838,11 +1154,13 @@ elif input_method == "Upload Excel File":
                                 "QTY supplied Tank 1": clean_numeric(row["QTY supplied Tank 1"]),
                                 "Qty before supply Tank 2": clean_numeric(row["Qty before supply Tank 2"]),
                                 "QTY supplied Tank 2": clean_numeric(row["QTY supplied Tank 2"]),
-                                "Approved CPD": clean_numeric(row["Approved CPD"]),
                                 "Supply Date": supply_day.strftime("%Y-%m-%d"),
                                 "Bobtail number": str(row["Bobtail number"]),
                                 "Type of supply": str(row.get("Type of supply", "1st supply")).strip(),
                             }
+                            uploaded_cpd = clean_numeric(row["Approved CPD"]) if has_approved_cpd else 0.0
+                            if has_approved_cpd and uploaded_cpd > 0:
+                                record["Approved CPD"] = uploaded_cpd
                             doc_id = existing.get(row["__key__"])
                             if not doc_id:
                                 # A corrected cycle label changes the key; fall back to
@@ -856,9 +1174,18 @@ elif input_method == "Upload Excel File":
                             if doc_id:
                                 used_docs.add(str(doc_id))
                                 batch.update(db.collection("supplies").document(str(doc_id)), record)
+                                if has_approved_cpd and uploaded_cpd > 0:
+                                    previous_cpd = safe_float(
+                                        df_raw.loc[df_raw["doc_id"] == doc_id].iloc[0].get("Approved CPD", 0.0)
+                                    )
+                                    add_cpd_update_to_batch(
+                                        batch, doc_id, previous_cpd, uploaded_cpd, "Upload Excel File"
+                                    )
                                 existing[row["__key__"]] = doc_id
                             else:
                                 ref = db.collection("supplies").document()
+                                if has_approved_cpd and uploaded_cpd > 0:
+                                    record.update(cpd_change_payload(0.0, uploaded_cpd, "Upload Excel File"))
                                 batch.set(ref, record)
                                 existing[row["__key__"]] = ref.id
                                 existing_by_day.setdefault(
@@ -1225,765 +1552,937 @@ def cohort_comparison(sites_df, recent_days):
     return pd.DataFrame(rows)
 
 
+def render_cpd_validation_queue():
+    st.subheader("✅ CPD Validation Queue")
+    st.caption(
+        "Newly changed approved CPDs appear here on the day they are updated. "
+        "Review the previous and updated values, enter a correction or note, then mark the item as checked."
+    )
+    if df_math.empty:
+        st.info("No supply records are available.")
+        return
+
+    control_col1, control_col2, control_col3 = st.columns(3)
+    with control_col1:
+        queue_date = st.date_input("Updates made on", value=date.today(), key="cpd_queue_date")
+    with control_col2:
+        queue_cycle_options = ["All cycles"] + cycle_options
+        queue_cycle_choice = st.selectbox(
+            "Supply cycle", queue_cycle_options,
+            index=queue_cycle_options.index(latest_cycle) if latest_cycle in queue_cycle_options else 0,
+            key="cpd_queue_cycle",
+        )
+    with control_col3:
+        include_checked = st.checkbox("Show checked items", value=True, key="cpd_queue_show_checked")
+
+    queue_cycle = None if queue_cycle_choice == "All cycles" else queue_cycle_choice
+    queue_df = build_cpd_validation_queue(
+        df_math, update_date=queue_date, cycle_label=queue_cycle, include_checked=include_checked
+    )
+    st.session_state["cpd_queue_export_date"] = queue_date
+    st.session_state["cpd_queue_export_cycle"] = queue_cycle
+
+    if queue_df.empty:
+        st.info(f"No CPD updates found for {queue_date} with the selected filters.")
+    else:
+        pending_count = int((queue_df["CPD Validation Queue"] == CPD_QUEUE_PENDING).sum())
+        checked_count = int((queue_df["CPD Validation Queue"] == CPD_QUEUE_CHECKED).sum())
+        metric_col1, metric_col2, metric_col3 = st.columns(3)
+        metric_col1.metric("Updated Records", len(queue_df))
+        metric_col2.metric("Pending Review", pending_count)
+        metric_col3.metric("Checked", checked_count)
+
+        display_cols = [
+            "CPD Validation Queue", "Updated At", "Site ID", "Supply Cycle", "Supply Date",
+            "Previous CPD", "Updated CPD", "CPD Change", "Update Source", "Updated By", "Validation Note",
+        ]
+        queue_view = fmt_date_cols(
+            queue_df[[c for c in display_cols if c in queue_df.columns]],
+            ["Updated At", "Supply Date"],
+        ).copy()
+        for cname in ["Previous CPD", "Updated CPD", "CPD Change"]:
+            if cname in queue_view.columns:
+                queue_view[cname] = queue_view[cname].round(2)
+        st.dataframe(queue_view, use_container_width=True, hide_index=True)
+
+        selection_labels = []
+        for _, row in queue_df.iterrows():
+            supply_day = pd.Timestamp(row["Supply Date"]).strftime("%Y-%m-%d") if pd.notnull(row.get("Supply Date")) else "No date"
+            selection_labels.append(
+                f"{row['Site ID']} | {supply_day} | {row['Updated CPD']:.2f} L/day | {row['CPD Validation Queue']}"
+            )
+        selected_index = st.selectbox(
+            "Select an update to review", range(len(queue_df)), format_func=lambda i: selection_labels[i]
+        )
+        selected_row = queue_df.iloc[selected_index]
+        with st.form("cpd_validation_review_form"):
+            st.markdown(
+                f"**Site:** {selected_row['Site ID']}  \n"
+                f"**Previous CPD:** {selected_row['Previous CPD']:.2f}  \n"
+                f"**Updated CPD:** {selected_row['Updated CPD']:.2f}  \n"
+                f"**Source:** {selected_row['Update Source']}"
+            )
+            corrected_cpd = st.number_input(
+                "Corrected Approved CPD", value=float(selected_row["Updated CPD"]),
+                min_value=0.0, format="%.2f",
+            )
+            validation_note = st.text_input(
+                "Validation note", value=str(selected_row["Validation Note"] or "")
+            )
+            action_col1, action_col2 = st.columns(2)
+            with action_col1:
+                save_correction = st.form_submit_button("💾 Save Correction", type="primary")
+            with action_col2:
+                mark_checked = st.form_submit_button("✅ Mark as Checked")
+
+        if save_correction or mark_checked:
+            if not db:
+                st.error("Database not connected.")
+            elif save_correction and corrected_cpd <= 0:
+                st.error("Corrected Approved CPD must be greater than zero.")
+            else:
+                try:
+                    batch = db.batch()
+                    doc_ref = db.collection("supplies").document(str(selected_row["doc_id"]))
+                    if save_correction:
+                        changed = add_cpd_update_to_batch(
+                            batch, selected_row["doc_id"], selected_row["Updated CPD"], corrected_cpd,
+                            "Validation Queue Correction", validation_note,
+                        )
+                        if not changed:
+                            batch.update(doc_ref, {
+                                "CPD Review Status": CPD_QUEUE_PENDING,
+                                "CPD Validation Note": validation_note,
+                            })
+                        batch.commit()
+                        st.success("✅ Correction saved and returned to Pending review.")
+                    else:
+                        batch.update(doc_ref, {
+                            "CPD Review Status": CPD_QUEUE_CHECKED,
+                            "CPD Checked At": datetime.now(timezone.utc).replace(tzinfo=None),
+                            "CPD Checked By": str(st.session_state.get("role", "Admin")),
+                            "CPD Validation Note": validation_note,
+                        })
+                        batch.commit()
+                        st.success("✅ CPD update marked as checked.")
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Could not save the validation action: {e}")
+
+    queue_export = fmt_date_cols(
+        queue_df.rename(columns={"doc_id": "Supply Record ID"}).drop(columns=["doc_id"], errors="ignore"),
+        ["Queue Date", "Updated At", "Supply Date"],
+    )
+    if queue_export.empty:
+        queue_export = pd.DataFrame(columns=[
+            "CPD Validation Queue", "Queue Date", "Updated At", "Site ID", "Supply Cycle",
+            "Supply Date", "Previous CPD", "Updated CPD", "CPD Change", "Update Source",
+            "Updated By", "Review Status", "Validation Note", "Supply Record ID",
+        ])
+    queue_output = io.BytesIO()
+    queue_export.to_excel(queue_output, index=False, sheet_name="CPD Validation Queue", engine="openpyxl")
+    st.download_button(
+        "📥 Download CPD Validation Queue (.xlsx)",
+        data=queue_output.getvalue(),
+        file_name=f"cpd_validation_queue_{queue_date}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+
 # ---------- 7. DASHBOARD LOGIC ----------
 role = st.session_state.role
 is_admin = role == "Admin"
 
-if not df_math.empty:
-    st.divider()
-
-    today = pd.Timestamp.today().normalize()
-
-    # The cycle comes from "Type of supply" so an Oct 3rd delivery made on
-    # 02/11 still counts inside the October cycle.
-    df_math["Supply Cycle"], _ = supply_cycle_parts(
-        get_col(df_math, "Supply Date"), get_col(df_math, "Type of supply")
-    )
-
-    if is_admin:
-        recent_window = st.sidebar.slider("Sites supplied within N days = 'recent'", 1, 60, 14,
-                                          help="Cohort split used by the consumption analysis.")
-        due_soon_window = st.sidebar.slider("Flag as 'Due soon' when next supply is within N days", 1, 60, 15)
-        df_math, df_sites = build_consumption_model(df_math, today.date(), recent_window, due_soon_window)
-    else:
-        # Team sessions never build the consumption model, so no CPD, projection
-        # or variance value is computed, let alone rendered.
-        recent_window, due_soon_window = 14, 15
-        df_sites = pd.DataFrame()
-
-    # Both roles need the litre total and its Metric Ton equivalent. The
-    # consumption model adds the litre column for Admin; Team gets it from the
-    # stored tank quantities.
-    if "Total QTY Supplied" not in df_math.columns:
-        df_math["Total QTY Supplied"] = (
-            num_col(df_math, "QTY supplied Tank 1")
-            + num_col(df_math, "QTY supplied Tank 2")
+dashboard_tab, validation_tab = st.tabs(["📊 Dashboard", "✅ CPD Validation Queue"])
+with dashboard_tab:
+    if not df_math.empty:
+        st.divider()
+    
+        today = pd.Timestamp.today().normalize()
+        selected_cycle = st.sidebar.selectbox(
+            "Dashboard supply cycle", cycle_options, index=0,
+            help="Defaults to the latest available cycle. Every summary metric, chart and export is limited to this cycle.",
         )
-    df_math["Total QTY Supplied (MT)"] = df_math["Total QTY Supplied"] / LITRES_PER_MT
-
-    st.sidebar.header("🔍 Filters")
-    valid_dates = df_math["Supply Date"].dropna()
-    if not valid_dates.empty:
-        min_date = valid_dates.min().date()
-        max_date = valid_dates.max().date()
-        start_date = st.sidebar.date_input("Start Date", value=min_date, min_value=min_date, max_value=max_date)
-        end_date = st.sidebar.date_input("End Date", value=max_date, min_value=min_date, max_value=max_date)
-    else:
-        start_date = st.sidebar.date_input("Start Date", value=date(2023, 1, 1))
-        end_date = st.sidebar.date_input("End Date", value=date(2026, 12, 31))
-
-    def unique_options(column):
-        if column in df_math.columns:
-            vals = [str(v) for v in df_math[column].dropna().unique()]
-            return sorted(vals)
-        return []
-
-    region_options = unique_options("Region")
-    cluster_options = unique_options("Cluster")
-    zone_options = unique_options("Zones")
-    supply_type_options = unique_options("Type of supply")
-    site_options = unique_options("Site ID")
-
-    selected_region = st.sidebar.multiselect("Region", region_options, default=region_options)
-    selected_cluster = st.sidebar.multiselect("Cluster", cluster_options, default=cluster_options)
-    selected_zone = st.sidebar.multiselect("Zones", zone_options, default=zone_options)
-    selected_supply_type = st.sidebar.multiselect("Type of Supply", supply_type_options,
-                                                  default=supply_type_options)
-    selected_site = st.sidebar.multiselect("Site ID", site_options, default=site_options)
-
-    filter_map = {"Region": selected_region, "Cluster": selected_cluster, "Zones": selected_zone,
-                  "Type of supply": selected_supply_type, "Site ID": selected_site}
-
-    mask_math = in_window(df_math, "Supply Date", start_date, end_date)
-    for cname, value in filter_map.items():
-        mask_math = apply_eq(mask_math, df_math, cname, value)
-    filtered_math_df = df_math[mask_math].copy()
-
-    mask_raw = in_window(df_raw, "Supply Date", start_date, end_date)
-    for cname, value in filter_map.items():
-        mask_raw = apply_eq(mask_raw, df_raw, cname, value)
-    filtered_raw_df = df_raw[mask_raw].copy()
-
-    mask_sites = pd.Series(True, index=df_sites.index)
-    for cname, value in filter_map.items():
-        mask_sites = apply_eq(mask_sites, df_sites, cname, value)
-    filtered_sites = df_sites[mask_sites].copy()
-
-    if not filtered_sites.empty and {"Site ID", "Supply Cycle", "Total QTY Supplied"} <= set(filtered_math_df.columns):
-        cycle_source = filtered_math_df.dropna(subset=["Supply Cycle"])
-        # The status table must total the cycle that is actually inside the
-        # selected date window, not the site's latest cycle overall.
-        latest_cycle = (
-            cycle_source.sort_values("Supply Date")
-            .drop_duplicates(subset=["Site ID"], keep="last")
-            .set_index("Site ID")["Supply Cycle"]
-        )
-        filtered_sites["Supply Cycle"] = (
-            filtered_sites["Site ID"].map(latest_cycle)
-            if "Supply Cycle" not in filtered_sites.columns
-            else filtered_sites["Site ID"].map(latest_cycle).fillna(filtered_sites["Supply Cycle"])
-        )
-        cycle_totals_map = cycle_source.groupby(["Site ID", "Supply Cycle"])["Total QTY Supplied"].sum()
-        cycle_count_map = cycle_source.groupby(["Site ID", "Supply Cycle"])["Supply Date"].count()
-        site_cycles = list(zip(filtered_sites["Site ID"], filtered_sites["Supply Cycle"]))
-        filtered_sites["Supplies in Cycle"] = [int(cycle_count_map.get(k, 0)) for k in site_cycles]
-        filtered_sites["Site Total Supplied (L)"] = [
-            round(float(cycle_totals_map.get(k, 0.0)), 2) for k in site_cycles
-        ]
-        filtered_sites["Site Total Supplied (MT)"] = (
-            filtered_sites["Site Total Supplied (L)"] / LITRES_PER_MT
-        ).round(2)
-
-    if filtered_math_df.empty:
-        st.warning("No data found for the selected filters.")
-    else:
-        st.subheader("📊 Summary Dashboard")
-        sites_supplied = filtered_math_df.loc[filtered_math_df["Total QTY Supplied"] > 0, "Site ID"].nunique()
-        t1 = pd.to_numeric(get_col(filtered_raw_df, "QTY supplied Tank 1"), errors="coerce").fillna(0)
-        t2 = pd.to_numeric(get_col(filtered_raw_df, "QTY supplied Tank 2"), errors="coerce").fillna(0)
-        total_supplied = float(t1.sum() + t2.sum())
-        total_supplied_mt = total_supplied / LITRES_PER_MT
-        total_waybills = len(df_waybills)
-
+    
         if is_admin:
-            total_sites_tracked = df_math["Site ID"].nunique()
-
-            valid_var = filtered_math_df[
-                (filtered_math_df["Estimated CPD"] > 0) & (filtered_math_df["Approved CPD (Effective)"] > 0)
-            ]
-            high_variance_count = int(
-                ((valid_var["CPD Variance"].abs() / valid_var["Approved CPD (Effective)"]) > 0.15).sum()
-            ) if not valid_var.empty else 0
-
-            if "Supply Alert" in filtered_sites.columns:
-                is_urgent = filtered_sites["Supply Alert"].astype(str).str.contains("OVERDUE|CRITICAL|WARNING")
-                urgent_supplies = int(filtered_sites.loc[is_urgent, "Site ID"].nunique())
-            else:
-                urgent_supplies = 0
-
-            col1, col2, col3, col4, col5, col6, col7 = st.columns(7)
-            col1.metric("Total Sites Tracked", total_sites_tracked)
-            col2.metric("Sites Supplied (window)", sites_supplied)
-            col3.metric("Total Fuel Supplied (L)", f"{total_supplied:,.2f} L")
-            col4.metric("Total Fuel Supplied (MT)", f"{total_supplied_mt:,.2f} MT",
-                        help=f"Litres ÷ {LITRES_PER_MT:,}")
-            col5.metric("High Variance", high_variance_count)
-            col6.metric("Urgent Sites", urgent_supplies)
-            col7.metric("Waybills Logged", total_waybills)
+            recent_window = st.sidebar.slider("Sites supplied within N days = 'recent'", 1, 60, 14,
+                                              help="Cohort split used by the consumption analysis.")
+            due_soon_window = st.sidebar.slider("Flag as 'Due soon' when next supply is within N days", 1, 60, 15)
+            df_math, df_sites = build_consumption_model(df_math, today.date(), recent_window, due_soon_window)
         else:
-            col1, col2, col3 = st.columns(3)
-            col1.metric("Sites Supplied (window)", sites_supplied)
-            col2.metric("Total Fuel Supplied (L)", f"{total_supplied:,.2f} L")
-            col3.metric("Total Fuel Supplied (MT)", f"{total_supplied_mt:,.2f} MT",
-                        help=f"Litres ÷ {LITRES_PER_MT:,}")
-            st.caption(
-                "Team access shows how many sites were supplied and the fuel delivered in litres and "
-                f"Metric Tonnes (1 MT = {LITRES_PER_MT:,} L). "
-                "Consumption, CPD, projection and variance analysis are Admin-only."
+            # Team sessions never build the consumption model, so no CPD, projection
+            # or variance value is computed, let alone rendered.
+            recent_window, due_soon_window = 14, 15
+            df_sites = pd.DataFrame()
+    
+        # Earlier cycles remain in df_math only as the baseline for CPD calculations.
+        dashboard_math_df = df_math[df_math["Supply Cycle"] == selected_cycle].copy()
+        dashboard_raw_df = df_raw[df_raw["Supply Cycle"] == selected_cycle].copy()
+    
+        # Both roles need the litre total and its Metric Ton equivalent. The
+        # consumption model adds the litre column for Admin; Team gets it from the
+        # stored tank quantities.
+        if "Total QTY Supplied" not in dashboard_math_df.columns:
+            dashboard_math_df["Total QTY Supplied"] = (
+                num_col(dashboard_math_df, "QTY supplied Tank 1")
+                + num_col(dashboard_math_df, "QTY supplied Tank 2")
             )
-
-        st.markdown("---")
-        st.subheader(f"📍 Sites & Fuel by Zone (1 MT = {LITRES_PER_MT:,} L)")
-        if "Zones" in filtered_math_df.columns:
-            # Records without a zone were previously dropped by groupby, which
-            # made whole supply cycles disappear. Keep them as "Unassigned".
-            zone_source = filtered_math_df.copy()
-            zone_source["Zones"] = (
-                zone_source["Zones"].fillna("Unassigned").astype(str).str.strip().replace("", "Unassigned")
+        dashboard_math_df["Total QTY Supplied (MT)"] = dashboard_math_df["Total QTY Supplied"] / LITRES_PER_MT
+    
+        st.sidebar.header("🔍 Filters")
+        valid_dates = dashboard_math_df["Supply Date"].dropna()
+        if not valid_dates.empty:
+            min_date = valid_dates.min().date()
+            max_date = valid_dates.max().date()
+            start_date = st.sidebar.date_input("Start Date", value=min_date, min_value=min_date, max_value=max_date)
+            end_date = st.sidebar.date_input("End Date", value=max_date, min_value=min_date, max_value=max_date)
+        else:
+            start_date = st.sidebar.date_input("Start Date", value=date.today().replace(day=1))
+            end_date = st.sidebar.date_input("End Date", value=date.today())
+    
+        def unique_options(column):
+            if column in dashboard_math_df.columns:
+                vals = [str(v) for v in dashboard_math_df[column].dropna().unique()]
+                return sorted(vals)
+            return []
+    
+        region_options = unique_options("Region")
+        cluster_options = unique_options("Cluster")
+        zone_options = unique_options("Zones")
+        supply_type_options = unique_options("Type of supply")
+        site_options = unique_options("Site ID")
+    
+        selected_region = st.sidebar.multiselect("Region", region_options, default=region_options)
+        selected_cluster = st.sidebar.multiselect("Cluster", cluster_options, default=cluster_options)
+        selected_zone = st.sidebar.multiselect("Zones", zone_options, default=zone_options)
+        selected_supply_type = st.sidebar.multiselect("Type of Supply", supply_type_options,
+                                                      default=supply_type_options)
+        selected_site = st.sidebar.multiselect("Site ID", site_options, default=site_options)
+    
+        filter_map = {"Region": selected_region, "Cluster": selected_cluster, "Zones": selected_zone,
+                      "Type of supply": selected_supply_type, "Site ID": selected_site}
+    
+        mask_math = in_window(dashboard_math_df, "Supply Date", start_date, end_date)
+        for cname, value in filter_map.items():
+            mask_math = apply_eq(mask_math, dashboard_math_df, cname, value)
+        filtered_math_df = dashboard_math_df[mask_math].copy()
+    
+        mask_raw = in_window(dashboard_raw_df, "Supply Date", start_date, end_date)
+        for cname, value in filter_map.items():
+            mask_raw = apply_eq(mask_raw, dashboard_raw_df, cname, value)
+        filtered_raw_df = dashboard_raw_df[mask_raw].copy()
+    
+        cycle_site_ids = set(dashboard_math_df["Site ID"].astype(str))
+        mask_sites = df_sites["Site ID"].astype(str).isin(cycle_site_ids) if not df_sites.empty else pd.Series(dtype=bool)
+        for cname, value in filter_map.items():
+            mask_sites = apply_eq(mask_sites, df_sites, cname, value)
+        filtered_sites = df_sites[mask_sites].copy()
+        if not filtered_sites.empty:
+            filtered_sites = filtered_sites[
+                filtered_sites["Site ID"].isin(set(filtered_math_df["Site ID"]))
+            ].copy()
+    
+        if not df_waybills.empty and "Trip Start Date" in df_waybills.columns:
+            cycle_waybills = df_waybills[in_window(df_waybills, "Trip Start Date", start_date, end_date)].copy()
+        else:
+            cycle_waybills = df_waybills.copy()
+    
+        if not filtered_sites.empty and {"Site ID", "Supply Cycle", "Total QTY Supplied"} <= set(filtered_math_df.columns):
+            cycle_source = filtered_math_df.dropna(subset=["Supply Cycle"])
+            latest_cycle_by_site = (
+                cycle_source.sort_values("Supply Date")
+                .drop_duplicates(subset=["Site ID"], keep="last")
+                .set_index("Site ID")["Supply Cycle"]
             )
-            zone_tbl = (
-                zone_source.groupby("Zones")
-                .agg(Sites=("Site ID", "nunique"),
-                     **{"Supplied (L)": ("Total QTY Supplied", "sum")})
-                .reset_index()
-                .rename(columns={"Zones": "Zone"})
-                .sort_values("Zone")
+            filtered_sites["Supply Cycle"] = (
+                filtered_sites["Site ID"].map(latest_cycle_by_site)
+                if "Supply Cycle" not in filtered_sites.columns
+                else filtered_sites["Site ID"].map(latest_cycle_by_site).fillna(filtered_sites["Supply Cycle"])
             )
-            zone_tbl["Supplied (L)"] = zone_tbl["Supplied (L)"].round(2)
-            zone_tbl["Supplied (MT)"] = (zone_tbl["Supplied (L)"] / LITRES_PER_MT).round(2)
-            zone_tbl = pd.concat([
-                zone_tbl,
-                pd.DataFrame([{
-                    "Zone": "Total",
-                    "Sites": filtered_math_df["Site ID"].nunique(),
-                    "Supplied (L)": round(float(filtered_math_df["Total QTY Supplied"].sum()), 2),
-                    "Supplied (MT)": round(
-                        float(filtered_math_df["Total QTY Supplied"].sum()) / LITRES_PER_MT, 2
-                    ),
-                }]),
-            ], ignore_index=True)
-            st.dataframe(zone_tbl, use_container_width=True, hide_index=True)
-
-            if "Supply Cycle" in zone_source.columns:
-                st.markdown("**Fuel supplied by zone and supply cycle (MT)**")
-                cycle_df = zone_source.dropna(subset=["Supply Cycle"])
-                _, cycle_sort = supply_cycle_parts(
-                    cycle_df["Supply Date"], get_col(cycle_df, "Type of supply")
-                )
-                cycle_keys = sorted({int(k) for k in cycle_sort.dropna().tolist()})
-                if cycle_df.empty or not cycle_keys:
-                    st.info("No dated supplies to split by supply cycle for these filters.")
+            cycle_totals_map = cycle_source.groupby(["Site ID", "Supply Cycle"])["Total QTY Supplied"].sum()
+            cycle_count_map = cycle_source.groupby(["Site ID", "Supply Cycle"])["Supply Date"].count()
+            site_cycles = list(zip(filtered_sites["Site ID"], filtered_sites["Supply Cycle"]))
+            filtered_sites["Supplies in Cycle"] = [int(cycle_count_map.get(k, 0)) for k in site_cycles]
+            filtered_sites["Site Total Supplied (L)"] = [
+                round(float(cycle_totals_map.get(k, 0.0)), 2) for k in site_cycles
+            ]
+            filtered_sites["Site Total Supplied (MT)"] = (
+                filtered_sites["Site Total Supplied (L)"] / LITRES_PER_MT
+            ).round(2)
+    
+        if filtered_math_df.empty:
+            st.warning("No data found for the selected filters.")
+        else:
+            st.info(f"Showing supply data for **{selected_cycle} only**. Earlier cycles are excluded from this dashboard.")
+            st.subheader(f"📊 Summary Dashboard — {selected_cycle}")
+            sites_supplied = filtered_math_df.loc[filtered_math_df["Total QTY Supplied"] > 0, "Site ID"].nunique()
+            total_supplied = float(filtered_math_df["Total QTY Supplied"].sum())
+            total_supplied_mt = total_supplied / LITRES_PER_MT
+            total_waybills = len(cycle_waybills)
+    
+            if is_admin:
+                total_sites_tracked = filtered_math_df["Site ID"].nunique()
+    
+                valid_var = filtered_math_df[
+                    (filtered_math_df["Estimated CPD"] > 0) & (filtered_math_df["Approved CPD (Effective)"] > 0)
+                ]
+                high_variance_count = int(
+                    ((valid_var["CPD Variance"].abs() / valid_var["Approved CPD (Effective)"]) > 0.15).sum()
+                ) if not valid_var.empty else 0
+    
+                if "Supply Alert" in filtered_sites.columns:
+                    is_urgent = filtered_sites["Supply Alert"].astype(str).str.contains("OVERDUE|CRITICAL|WARNING")
+                    urgent_supplies = int(filtered_sites.loc[is_urgent, "Site ID"].nunique())
                 else:
-                    # Every month between the first and last cycle is shown, so a
-                    # cycle with no recorded supply appears as 0 instead of vanishing.
-                    cycle_order = []
-                    year, month = divmod(cycle_keys[0], 100)
-                    end_year, end_month = divmod(cycle_keys[-1], 100)
-                    while (year, month) <= (end_year, end_month):
-                        cycle_order.append(f"{MONTH_ABBR[month]} {year}")
-                        month += 1
-                        if month == 13:
-                            month, year = 1, year + 1
-                    zone_cycle = pd.pivot_table(
-                        cycle_df, index="Zones", columns="Supply Cycle",
-                        values="Total QTY Supplied (MT)", aggfunc="sum", fill_value=0,
-                    ).reindex(columns=cycle_order, fill_value=0)
-                    zone_cycle["Total"] = zone_cycle.sum(axis=1)
-                    zone_cycle.loc["Total"] = zone_cycle.sum()
-                    zone_cycle = zone_cycle.round(2).reset_index().rename(columns={"Zones": "Zone"})
-                    st.caption(
-                        "Cycles come from the month named in Type of supply (e.g. 'Oct 3rd Supply'), "
-                        f"so a delivery made in early November still counts in October. Values are Metric "
-                        f"Tonnes (1 MT = {LITRES_PER_MT:,} L); records without a zone show as Unassigned."
+                    urgent_supplies = 0
+    
+                col1, col2, col3, col4, col5, col6, col7 = st.columns(7)
+                col1.metric("Sites in Cycle", total_sites_tracked)
+                col2.metric("Sites Supplied (cycle)", sites_supplied)
+                col3.metric("Fuel Supplied (L)", f"{total_supplied:,.2f} L")
+                col4.metric("Fuel Supplied (MT)", f"{total_supplied_mt:,.2f} MT",
+                            help=f"Litres ÷ {LITRES_PER_MT:,}")
+                col5.metric("High Variance", high_variance_count)
+                col6.metric("Urgent Sites", urgent_supplies)
+                col7.metric("Waybills in Window", total_waybills)
+            else:
+                col1, col2, col3 = st.columns(3)
+                col1.metric("Sites Supplied (cycle)", sites_supplied)
+                col2.metric("Fuel Supplied (L)", f"{total_supplied:,.2f} L")
+                col3.metric("Fuel Supplied (MT)", f"{total_supplied_mt:,.2f} MT",
+                            help=f"Litres ÷ {LITRES_PER_MT:,}")
+                st.caption(
+                    f"Team access shows sites and fuel supplied in {selected_cycle} only, in litres and "
+                    f"Metric Tonnes (1 MT = {LITRES_PER_MT:,} L). "
+                    "Consumption, CPD, projection and variance analysis are Admin-only."
+                )
+    
+            st.markdown("---")
+            st.subheader(f"📍 Sites & Fuel by Zone — {selected_cycle} (1 MT = {LITRES_PER_MT:,} L)")
+            if "Zones" in filtered_math_df.columns:
+                # Records without a zone were previously dropped by groupby, which
+                # made whole supply cycles disappear. Keep them as "Unassigned".
+                zone_source = filtered_math_df.copy()
+                zone_source["Zones"] = (
+                    zone_source["Zones"].fillna("Unassigned").astype(str).str.strip().replace("", "Unassigned")
+                )
+                zone_tbl = (
+                    zone_source.groupby("Zones")
+                    .agg(Sites=("Site ID", "nunique"),
+                         **{"Supplied (L)": ("Total QTY Supplied", "sum")})
+                    .reset_index()
+                    .rename(columns={"Zones": "Zone"})
+                    .sort_values("Zone")
+                )
+                zone_tbl["Supplied (L)"] = zone_tbl["Supplied (L)"].round(2)
+                zone_tbl["Supplied (MT)"] = (zone_tbl["Supplied (L)"] / LITRES_PER_MT).round(2)
+                zone_tbl = pd.concat([
+                    zone_tbl,
+                    pd.DataFrame([{
+                        "Zone": "Total",
+                        "Sites": filtered_math_df["Site ID"].nunique(),
+                        "Supplied (L)": round(float(filtered_math_df["Total QTY Supplied"].sum()), 2),
+                        "Supplied (MT)": round(
+                            float(filtered_math_df["Total QTY Supplied"].sum()) / LITRES_PER_MT, 2
+                        ),
+                    }]),
+                ], ignore_index=True)
+                st.dataframe(zone_tbl, use_container_width=True, hide_index=True)
+    
+                if "Supply Cycle" in zone_source.columns:
+                    st.markdown(f"**Fuel supplied by zone — {selected_cycle} (MT)**")
+                    cycle_df = zone_source.dropna(subset=["Supply Cycle"])
+                    _, cycle_sort = supply_cycle_parts(
+                        cycle_df["Supply Date"], get_col(cycle_df, "Type of supply")
                     )
-                    st.dataframe(zone_cycle, use_container_width=True, hide_index=True)
-
-        st.markdown("---")
-        st.subheader("🚛 Sites by Supply Type")
-        if "Type of supply" in filtered_math_df.columns:
-            supply_counts = filtered_math_df.groupby("Type of supply")["Site ID"].nunique().sort_values(ascending=False)
-            if len(supply_counts) > 0:
-                cols = st.columns(min(len(supply_counts), 4))
-                for i, (stype, count) in enumerate(supply_counts.items()):
-                    with cols[i % 4]:
-                        st.metric(str(stype).title(), count)
-        st.markdown("---")
-
-        region_unit = st.radio("Region chart unit", ["Litres (L)", "Metric Tonnes (MT)"],
-                               horizontal=True, key="region_chart_unit")
-        region_col = "Total QTY Supplied" if region_unit.startswith("Litres") else "Total QTY Supplied (MT)"
-        region_title = f"Total QTY Supplied by Region ({region_unit})"
-
-        if is_admin:
-            chart_col1, chart_col2 = st.columns(2)
-            with chart_col1:
+                    cycle_keys = sorted({int(k) for k in cycle_sort.dropna().tolist()})
+                    if cycle_df.empty or not cycle_keys:
+                        st.info("No dated supplies to split by supply cycle for these filters.")
+                    else:
+                        # Every month between the first and last cycle is shown, so a
+                        # cycle with no recorded supply appears as 0 instead of vanishing.
+                        cycle_order = []
+                        year, month = divmod(cycle_keys[0], 100)
+                        end_year, end_month = divmod(cycle_keys[-1], 100)
+                        while (year, month) <= (end_year, end_month):
+                            cycle_order.append(f"{MONTH_ABBR[month]} {year}")
+                            month += 1
+                            if month == 13:
+                                month, year = 1, year + 1
+                        zone_cycle = pd.pivot_table(
+                            cycle_df, index="Zones", columns="Supply Cycle",
+                            values="Total QTY Supplied (MT)", aggfunc="sum", fill_value=0,
+                        ).reindex(columns=cycle_order, fill_value=0)
+                        zone_cycle["Total"] = zone_cycle.sum(axis=1)
+                        zone_cycle.loc["Total"] = zone_cycle.sum()
+                        zone_cycle = zone_cycle.round(2).reset_index().rename(columns={"Zones": "Zone"})
+                        st.caption(
+                            "Cycles come from the month named in Type of supply (e.g. 'Oct 3rd Supply'), "
+                            f"so a delivery made in early November still counts in October. Values are Metric "
+                            f"Tonnes (1 MT = {LITRES_PER_MT:,} L); records without a zone show as Unassigned."
+                        )
+                        st.dataframe(zone_cycle, use_container_width=True, hide_index=True)
+    
+            st.markdown("---")
+            st.subheader("🚛 Sites by Supply Type")
+            if "Type of supply" in filtered_math_df.columns:
+                supply_counts = filtered_math_df.groupby("Type of supply")["Site ID"].nunique().sort_values(ascending=False)
+                if len(supply_counts) > 0:
+                    cols = st.columns(min(len(supply_counts), 4))
+                    for i, (stype, count) in enumerate(supply_counts.items()):
+                        with cols[i % 4]:
+                            st.metric(str(stype).title(), count)
+            st.markdown("---")
+    
+            region_unit = st.radio("Region chart unit", ["Litres (L)", "Metric Tonnes (MT)"],
+                                   horizontal=True, key="region_chart_unit")
+            region_col = "Total QTY Supplied" if region_unit.startswith("Litres") else "Total QTY Supplied (MT)"
+            region_title = f"Total QTY Supplied by Region ({region_unit})"
+    
+            if is_admin:
+                chart_col1, chart_col2 = st.columns(2)
+                with chart_col1:
+                    st.subheader(region_title)
+                    if "Region" in filtered_math_df.columns:
+                        st.bar_chart(filtered_math_df.groupby("Region")[region_col].sum(),
+                                     use_container_width=True)
+                with chart_col2:
+                    st.subheader("Variance Status Distribution (per supply)")
+                    status_counts = filtered_math_df["_status_key"].value_counts().rename_axis("_status_key").reset_index(name="Count")
+                    labels = {"target": "🟢 On Target", "slight": "🟡 Slight Variance",
+                              "high": "🔴 High Variance", "na": "⚪ N/A"}
+                    color_map = {"🟢 On Target": "#28a745", "🟡 Slight Variance": "#ffc107",
+                                 "🔴 High Variance": "#dc3545", "⚪ N/A": "#6c757d"}
+                    status_counts["Status"] = status_counts["_status_key"].map(labels)
+                    fig = px.bar(status_counts, x="Status", y="Count", color="Status",
+                                 color_discrete_map=color_map, text="Count")
+                    fig.update_layout(showlegend=False, yaxis_title="Supply records", xaxis_title="")
+                    st.plotly_chart(fig, use_container_width=True)
+                    if not filtered_sites.empty and "Variance Status" in filtered_sites.columns:
+                        na_sites = int((filtered_sites["Variance Status"] == VARIANCE_LABELS["na"]).sum())
+                        st.caption(
+                            f"Counts are supply records, not sites. Each site's first recorded supply has no "
+                            f"earlier reading, so it is always N/A — that alone is one N/A record per site. "
+                            f"At site level, {na_sites} of {len(filtered_sites)} sites have no measurable CPD; "
+                            f"see 'Sites without a CPD — reason breakdown' below."
+                        )
+            else:
                 st.subheader(region_title)
                 if "Region" in filtered_math_df.columns:
                     st.bar_chart(filtered_math_df.groupby("Region")[region_col].sum(),
                                  use_container_width=True)
-            with chart_col2:
-                st.subheader("Variance Status Distribution (per supply)")
-                status_counts = filtered_math_df["_status_key"].value_counts().rename_axis("_status_key").reset_index(name="Count")
-                labels = {"target": "🟢 On Target", "slight": "🟡 Slight Variance",
-                          "high": "🔴 High Variance", "na": "⚪ N/A"}
-                color_map = {"🟢 On Target": "#28a745", "🟡 Slight Variance": "#ffc107",
-                             "🔴 High Variance": "#dc3545", "⚪ N/A": "#6c757d"}
-                status_counts["Status"] = status_counts["_status_key"].map(labels)
-                fig = px.bar(status_counts, x="Status", y="Count", color="Status",
-                             color_discrete_map=color_map, text="Count")
-                fig.update_layout(showlegend=False, yaxis_title="Supply records", xaxis_title="")
-                st.plotly_chart(fig, use_container_width=True)
-                if not filtered_sites.empty and "Variance Status" in filtered_sites.columns:
-                    na_sites = int((filtered_sites["Variance Status"] == VARIANCE_LABELS["na"]).sum())
-                    st.caption(
-                        f"Counts are supply records, not sites. Each site's first recorded supply has no "
-                        f"earlier reading, so it is always N/A — that alone is one N/A record per site. "
-                        f"At site level, {na_sites} of {len(filtered_sites)} sites have no measurable CPD; "
-                        f"see 'Sites without a CPD — reason breakdown' below."
-                    )
-        else:
-            st.subheader(region_title)
-            if "Region" in filtered_math_df.columns:
-                st.bar_chart(filtered_math_df.groupby("Region")[region_col].sum(),
-                             use_container_width=True)
-
-        # ---------- 7.5 CONSUMPTION ANALYSIS: RECENT vs PAST SUPPLY ----------
-        # Admin only: this whole block is built from the consumption model that
-        # team sessions never compute.
-        if is_admin:
-            st.markdown("---")
-            st.subheader("🔥 Consumption Analysis — Sites supplied recently vs in the past")
-            st.caption(
-                f"'Recently' = last supply within {recent_window} days of {today.date()}. "
-                "CPD is derived from the gap between consecutive supplies: "
-                "(before_prev + supplied_prev − before_current) ÷ days between supplies."
-            )
-
-            if filtered_sites.empty:
-                st.info("No site-level consumption data for the current filters.")
-            else:
-                cohort_tbl = cohort_comparison(filtered_sites, recent_window)
-                st.dataframe(cohort_tbl, use_container_width=True, hide_index=True)
-
-                c1, c2, c3, c4 = st.columns(4)
-                recent_grp = filtered_sites[filtered_sites["Cohort"] == "Supplied recently"]
-                past_grp = filtered_sites[filtered_sites["Cohort"] != "Supplied recently"]
-                c1.metric("Sites supplied recently", len(recent_grp))
-                c2.metric("Sites last supplied earlier", len(past_grp))
-                c3.metric("Overdue sites", int((filtered_sites["Supply Cohort Key"] == "overdue").sum()))
-                c4.metric("Sites with no CPD data", int((filtered_sites["Supply Cohort Key"] == "no_data").sum()))
-
-                layout_col1, layout_col2 = st.columns(2)
-                with layout_col1:
-                    st.markdown("**Sites by supply status**")
-                    label_colors = {COHORT_LABELS[k]: c for k, c in COHORT_COLORS.items()}
-                    cohort_counts = (filtered_sites.groupby("Supply Cohort Key", observed=True)
-                                     .size().rename("Sites").reset_index())
-                    order = [k for k in ("recent", "due_soon", "overdue", "steady", "no_data")
-                             if k in set(cohort_counts["Supply Cohort Key"])]
-                    cohort_counts["Supply Cohort Key"] = pd.Categorical(
-                        cohort_counts["Supply Cohort Key"], categories=order, ordered=True)
-                    cohort_counts = cohort_counts.sort_values("Supply Cohort Key").reset_index(drop=True)
-                    cohort_counts["Supply Cohort"] = cohort_counts["Supply Cohort Key"].map(COHORT_LABELS)
-                    fig_cohort = px.bar(cohort_counts, x="Supply Cohort", y="Sites",
-                                        color="Supply Cohort", color_discrete_map=label_colors, text="Sites")
-                    fig_cohort.update_layout(showlegend=False, xaxis_title="", yaxis_title="Sites")
-                    st.plotly_chart(fig_cohort, use_container_width=True)
-
-                with layout_col2:
-                    st.markdown("**Average CPD by supply status**")
-                    cpd_by_cohort = (filtered_sites[filtered_sites["CPD"].notna()]
-                                     .groupby("Supply Cohort")
-                                     .agg(Avg_CPD=("CPD", "mean"), Approved=("Approved CPD", "mean"),
-                                          Sites=("Site ID", "nunique"))
-                                     .reset_index())
-                    if not cpd_by_cohort.empty:
-                        fig_cpd = px.bar(cpd_by_cohort.melt(id_vars=["Supply Cohort", "Sites"],
-                                                            value_vars=["Avg_CPD", "Approved"],
-                                                            var_name="Metric", value_name="L/day"),
-                                         x="Supply Cohort", y="L/day", color="Metric",
-                                         hover_data=["Sites"])
-                        fig_cpd.update_layout(xaxis_title="", yaxis_title="Litres per day")
-                        st.plotly_chart(fig_cpd, use_container_width=True)
-
-                st.markdown("**Supply vs consumption by month**")
-                monthly = filtered_math_df.copy()
-                if not monthly.empty:
-                    monthly["Month"] = monthly["Supply Date"].dt.to_period("M").astype(str)
-                    monthly_tbl = monthly.groupby("Month").agg(
-                        Supplied=("Total QTY Supplied", "sum"),
-                        Consumed=("Total_Consumed", "sum"),
-                        Sites=("Site ID", "nunique"),
-                    ).reset_index()
-                    monthly_tbl["Gap (Supplied − Consumed)"] = monthly_tbl["Supplied"] - monthly_tbl["Consumed"]
-                    fig_month = px.line(
-                        monthly_tbl.melt(id_vars="Month", value_vars=["Supplied", "Consumed"],
-                                         var_name="Flow", value_name="Litres"),
-                        x="Month", y="Litres", color="Flow", markers=True)
-                    st.plotly_chart(fig_month, use_container_width=True)
-                    st.dataframe(monthly_tbl, use_container_width=True, hide_index=True)
-
-                st.markdown("**Burn rate vs time since last supply**")
-                scatter_df = filtered_sites[filtered_sites["CPD"].notna() & filtered_sites["Days Since Last Supply"].notna()]
-                if not scatter_df.empty:
-                    fig_scatter = px.scatter(
-                        scatter_df, x="Days Since Last Supply", y="CPD", color="Supply Cohort",
-                        size="Qty After Last Supply", hover_name="Site ID",
-                        hover_data=["Approved CPD", "Projected Days Left", "Estimated Next Supply Date"],
-                        color_discrete_map=label_colors)
-                    avg_approved = scatter_df["Approved CPD"].replace(0, np.nan).mean()
-                    if pd.notna(avg_approved):
-                        fig_scatter.add_hline(y=float(avg_approved), line_dash="dot",
-                                              annotation_text="Avg approved CPD")
-                    fig_scatter.update_layout(xaxis_title="Days since last supply",
-                                              yaxis_title="Estimated CPD (L/day)")
-                    st.plotly_chart(fig_scatter, use_container_width=True)
-
-                st.markdown("**Site-level consumption status**")
-                site_cols = ["Site ID", "Region", "Cluster", "Zones", "Supply Cycle", "Type of supply",
-                             "Supplies in Cycle",
-                             "Site Total Supplied (L)", "Site Total Supplied (MT)", "Last Supply Date",
-                             "Days Since Last Supply", "Supply Cohort", "Approved CPD", "CPD", "CPD Basis",
-                             "Avg Days Between Supplies", "Qty After Last Supply", "Projected Qty Today",
-                             "Projected Days Left", "Estimated Next Supply Date", "Supply Alert", "Variance Status"]
-                status_view = fmt_date_cols(
-                    filtered_sites[[c for c in site_cols if c in filtered_sites.columns]],
-                    ["Last Supply Date"],
-                )
-                numeric_view = ["Days Since Last Supply", "Approved CPD", "CPD", "Avg Days Between Supplies",
-                                "Qty After Last Supply", "Projected Qty Today", "Projected Days Left"]
-                for cname in numeric_view:
-                    if cname in status_view.columns:
-                        status_view[cname] = status_view[cname].round(2)
-                st.dataframe(status_view, use_container_width=True, hide_index=True)
+    
+            # ---------- 7.5 CONSUMPTION ANALYSIS: RECENT vs PAST SUPPLY ----------
+            # Admin only: this whole block is built from the consumption model that
+            # team sessions never compute.
+            if is_admin:
+                st.markdown("---")
+                st.subheader("🔥 Consumption Analysis — Sites supplied recently vs in the past")
                 st.caption(
-                    "A CPD is calculated from the site's previous supply even when that supply belongs to "
-                    "an earlier cycle. N/A remains only when the site has no usable earlier supply (or "
-                    "consumption came out zero/negative); a site with no measured CPD shows its approved "
-                    "target instead, and 'CPD Basis' says which value is shown."
+                    f"'Recently' = last supply within {recent_window} days of {today.date()}. "
+                    "CPD is derived from the gap between consecutive supplies: "
+                    "(before_prev + supplied_prev − before_current) ÷ days between supplies."
                 )
-                with st.expander("Sites without a CPD — reason breakdown"):
-                    basis_counts = (
-                        filtered_sites["CPD Basis"].fillna("Unknown").value_counts()
-                        .rename_axis("CPD Basis").reset_index(name="Sites")
+    
+                if filtered_sites.empty:
+                    st.info("No site-level consumption data for the current filters.")
+                else:
+                    cohort_tbl = cohort_comparison(filtered_sites, recent_window)
+                    st.dataframe(cohort_tbl, use_container_width=True, hide_index=True)
+    
+                    c1, c2, c3, c4 = st.columns(4)
+                    recent_grp = filtered_sites[filtered_sites["Cohort"] == "Supplied recently"]
+                    past_grp = filtered_sites[filtered_sites["Cohort"] != "Supplied recently"]
+                    c1.metric("Sites supplied recently", len(recent_grp))
+                    c2.metric("Sites last supplied earlier", len(past_grp))
+                    c3.metric("Overdue sites", int((filtered_sites["Supply Cohort Key"] == "overdue").sum()))
+                    c4.metric("Sites with no CPD data", int((filtered_sites["Supply Cohort Key"] == "no_data").sum()))
+    
+                    layout_col1, layout_col2 = st.columns(2)
+                    with layout_col1:
+                        st.markdown("**Sites by supply status**")
+                        label_colors = {COHORT_LABELS[k]: c for k, c in COHORT_COLORS.items()}
+                        cohort_counts = (filtered_sites.groupby("Supply Cohort Key", observed=True)
+                                         .size().rename("Sites").reset_index())
+                        order = [k for k in ("recent", "due_soon", "overdue", "steady", "no_data")
+                                 if k in set(cohort_counts["Supply Cohort Key"])]
+                        cohort_counts["Supply Cohort Key"] = pd.Categorical(
+                            cohort_counts["Supply Cohort Key"], categories=order, ordered=True)
+                        cohort_counts = cohort_counts.sort_values("Supply Cohort Key").reset_index(drop=True)
+                        cohort_counts["Supply Cohort"] = cohort_counts["Supply Cohort Key"].map(COHORT_LABELS)
+                        fig_cohort = px.bar(cohort_counts, x="Supply Cohort", y="Sites",
+                                            color="Supply Cohort", color_discrete_map=label_colors, text="Sites")
+                        fig_cohort.update_layout(showlegend=False, xaxis_title="", yaxis_title="Sites")
+                        st.plotly_chart(fig_cohort, use_container_width=True)
+    
+                    with layout_col2:
+                        st.markdown("**Average CPD by supply status**")
+                        cpd_by_cohort = (filtered_sites[filtered_sites["CPD"].notna()]
+                                         .groupby("Supply Cohort")
+                                         .agg(Avg_CPD=("CPD", "mean"), Approved=("Approved CPD", "mean"),
+                                              Sites=("Site ID", "nunique"))
+                                         .reset_index())
+                        if not cpd_by_cohort.empty:
+                            fig_cpd = px.bar(cpd_by_cohort.melt(id_vars=["Supply Cohort", "Sites"],
+                                                                value_vars=["Avg_CPD", "Approved"],
+                                                                var_name="Metric", value_name="L/day"),
+                                             x="Supply Cohort", y="L/day", color="Metric",
+                                             hover_data=["Sites"])
+                            fig_cpd.update_layout(xaxis_title="", yaxis_title="Litres per day")
+                            st.plotly_chart(fig_cpd, use_container_width=True)
+    
+                    st.markdown("**Supply vs consumption by month**")
+                    monthly = filtered_math_df.copy()
+                    if not monthly.empty:
+                        monthly["Month"] = monthly["Supply Date"].dt.to_period("M").astype(str)
+                        monthly_tbl = monthly.groupby("Month").agg(
+                            Supplied=("Total QTY Supplied", "sum"),
+                            Consumed=("Total_Consumed", "sum"),
+                            Sites=("Site ID", "nunique"),
+                        ).reset_index()
+                        monthly_tbl["Gap (Supplied − Consumed)"] = monthly_tbl["Supplied"] - monthly_tbl["Consumed"]
+                        fig_month = px.line(
+                            monthly_tbl.melt(id_vars="Month", value_vars=["Supplied", "Consumed"],
+                                             var_name="Flow", value_name="Litres"),
+                            x="Month", y="Litres", color="Flow", markers=True)
+                        st.plotly_chart(fig_month, use_container_width=True)
+                        st.dataframe(monthly_tbl, use_container_width=True, hide_index=True)
+    
+                    st.markdown("**Burn rate vs time since last supply**")
+                    scatter_df = filtered_sites[filtered_sites["CPD"].notna() & filtered_sites["Days Since Last Supply"].notna()]
+                    if not scatter_df.empty:
+                        fig_scatter = px.scatter(
+                            scatter_df, x="Days Since Last Supply", y="CPD", color="Supply Cohort",
+                            size="Qty After Last Supply", hover_name="Site ID",
+                            hover_data=["Approved CPD", "Projected Days Left", "Estimated Next Supply Date"],
+                            color_discrete_map=label_colors)
+                        avg_approved = scatter_df["Approved CPD"].replace(0, np.nan).mean()
+                        if pd.notna(avg_approved):
+                            fig_scatter.add_hline(y=float(avg_approved), line_dash="dot",
+                                                  annotation_text="Avg approved CPD")
+                        fig_scatter.update_layout(xaxis_title="Days since last supply",
+                                                  yaxis_title="Estimated CPD (L/day)")
+                        st.plotly_chart(fig_scatter, use_container_width=True)
+    
+                    st.markdown("**Site-level consumption status**")
+                    site_cols = ["Site ID", "Region", "Cluster", "Zones", "Supply Cycle", "Type of supply",
+                                 "Supplies in Cycle",
+                                 "Site Total Supplied (L)", "Site Total Supplied (MT)", "Last Supply Date",
+                                 "Days Since Last Supply", "Supply Cohort", "Approved CPD", "CPD", "CPD Basis",
+                                 "Avg Days Between Supplies", "Qty After Last Supply", "Projected Qty Today",
+                                 "Projected Days Left", "Estimated Next Supply Date", "Supply Alert", "Variance Status"]
+                    status_view = fmt_date_cols(
+                        filtered_sites[[c for c in site_cols if c in filtered_sites.columns]],
+                        ["Last Supply Date"],
                     )
-                    st.dataframe(basis_counts, use_container_width=True, hide_index=True)
-
-        st.markdown("---")
-        st.subheader("📜 Site History & CPD Trend")
-        st.write("Select a site below to see its Estimated CPD history across all months.")
-        if is_admin:
-            history_site = st.selectbox("Select Site ID to view history:", sorted(df_math["Site ID"].unique().tolist()))
-            site_hist_df = df_math[df_math["Site ID"] == history_site].sort_values("Supply Date")
-            hist_cols = ["Supply Date", "Type of supply", "Total QTY Supplied", "Total QTY Supplied (MT)",
-                         "Total_Consumed", "Days_Diff", "Estimated CPD", "Approved CPD",
-                         "Approved CPD (Effective)", "CPD Variance",
-                         "Variance Status", "CPD Reason", "Reading Check"]
-            hist_view = site_hist_df[[c for c in hist_cols if c in site_hist_df.columns]].copy()
-            if "Total QTY Supplied (MT)" in hist_view.columns:
-                hist_view["Total QTY Supplied (MT)"] = hist_view["Total QTY Supplied (MT)"].round(2)
-            st.dataframe(hist_view, hide_index=True, use_container_width=True)
-            if not site_hist_df.empty:
-                chart_data = site_hist_df[["Supply Date", "Estimated CPD", "Approved CPD"]].melt(
-                    id_vars="Supply Date", value_vars=["Estimated CPD", "Approved CPD"],
-                    var_name="CPD Type", value_name="Value")
-                fig_hist = px.line(chart_data, x="Supply Date", y="Value", color="CPD Type",
-                                   markers=True, title=f"CPD History for {history_site}")
-                st.plotly_chart(fig_hist, use_container_width=True)
-        else:
-            st.subheader("📜 Site Supply History")
-            history_site = st.selectbox("Select Site ID to view history:", sorted(df_math["Site ID"].unique().tolist()))
-            site_hist_df = df_math[df_math["Site ID"] == history_site].sort_values("Supply Date").copy()
-            site_hist_df["Total QTY Supplied"] = (
-                num_col(site_hist_df, "QTY supplied Tank 1")
-                + num_col(site_hist_df, "QTY supplied Tank 2")
-            )
-            site_hist_df["Total QTY Supplied (MT)"] = site_hist_df["Total QTY Supplied"] / LITRES_PER_MT
-            hist_cols = ["Supply Date", "Type of supply", "QTY supplied Tank 1", "QTY supplied Tank 2",
-                         "Total QTY Supplied", "Total QTY Supplied (MT)", "Bobtail number"]
-            hist_view = site_hist_df[[c for c in hist_cols if c in site_hist_df.columns]].copy()
-            hist_view["Total QTY Supplied (MT)"] = hist_view["Total QTY Supplied (MT)"].round(2)
-            st.dataframe(hist_view, hide_index=True, use_container_width=True)
-
-        st.markdown("---")
-        st.subheader("📋 Current Status (Latest Record per Site and Supply Cycle)")
-        df_latest = filtered_math_df.sort_values("Supply Date").drop_duplicates(
-            subset=["Site ID", "Supply Cycle"], keep="last"
-        ).copy()
-        cycle_key = ["Site ID", "Supply Cycle"]
-        cycle_keys = list(zip(df_latest["Site ID"], df_latest["Supply Cycle"]))
-        site_total_map = filtered_math_df.groupby(cycle_key)["Total QTY Supplied"].sum()
-        cycle_count_map = filtered_math_df.groupby(cycle_key)["Supply Date"].count()
-        df_latest["Supplies in Cycle"] = [int(cycle_count_map.get(k, 0)) for k in cycle_keys]
-        df_latest["Site Total Supplied (L)"] = [
-            round(float(site_total_map.get(k, 0.0)), 2) for k in cycle_keys
-        ]
-        df_latest["Site Total Supplied (MT)"] = (
-            df_latest["Site Total Supplied (L)"] / LITRES_PER_MT
-        ).round(2)
-
-        if is_admin:
-            display_cols = ["Site ID", "Region", "Cluster", "Zones", "Supply Cycle", "Supplies in Cycle",
-                            "Type of supply", "Total QTY Supplied",
-                            "Total QTY Supplied (MT)",
-                            "Site Total Supplied (L)", "Site Total Supplied (MT)",
-                            "Total QTY Before Supply", "Approved CPD", "Estimated CPD", "CPD Variance",
-                            "Variance Status", "Supply Date", "Estimated Next Supply Date", "Supply Alert",
-                            "Bobtail number"]
-        else:
-            display_cols = ["Site ID", "Region", "Cluster", "Zones", "Supply Cycle", "Supplies in Cycle",
-                            "Type of supply",
-                            "QTY supplied Tank 1", "QTY supplied Tank 2", "Total QTY Supplied",
-                            "Total QTY Supplied (MT)",
-                            "Site Total Supplied (L)", "Site Total Supplied (MT)",
-                            "Supply Date", "Bobtail number"]
-
-        status_view_df = df_latest[[c for c in display_cols if c in df_latest.columns]].copy()
-        if "Total QTY Supplied (MT)" in status_view_df.columns:
-            status_view_df["Total QTY Supplied (MT)"] = status_view_df["Total QTY Supplied (MT)"].round(2)
-        st.dataframe(status_view_df, use_container_width=True, hide_index=True)
-
-        # ---------- WAYBILL TRACKER (Admin only) ----------
-        if is_admin:
+                    numeric_view = ["Days Since Last Supply", "Approved CPD", "CPD", "Avg Days Between Supplies",
+                                    "Qty After Last Supply", "Projected Qty Today", "Projected Days Left"]
+                    for cname in numeric_view:
+                        if cname in status_view.columns:
+                            status_view[cname] = status_view[cname].round(2)
+                    st.dataframe(status_view, use_container_width=True, hide_index=True)
+                    st.caption(
+                        "A CPD is calculated from the site's previous supply even when that supply belongs to "
+                        "an earlier cycle. N/A remains only when the site has no usable earlier supply (or "
+                        "consumption came out zero/negative); a site with no measured CPD shows its approved "
+                        "target instead, and 'CPD Basis' says which value is shown."
+                    )
+                    with st.expander("Sites without a CPD — reason breakdown"):
+                        basis_counts = (
+                            filtered_sites["CPD Basis"].fillna("Unknown").value_counts()
+                            .rename_axis("CPD Basis").reset_index(name="Sites")
+                        )
+                        st.dataframe(basis_counts, use_container_width=True, hide_index=True)
+    
             st.markdown("---")
-            st.subheader("🚛 Waybill Tracker & Truck Variance Analysis")
-            if not df_waybills.empty:
-                valid_wb_dates = df_waybills["Trip Start Date"].dropna() if "Trip Start Date" in df_waybills.columns else pd.Series(dtype="datetime64[ns]")
-                if not valid_wb_dates.empty:
-                    wb_min = valid_wb_dates.min().date()
-                    wb_max = valid_wb_dates.max().date()
-                    wb_filter_date = st.date_input("Filter Waybills by Trip Start Date", value=wb_max,
-                                                   min_value=wb_min, max_value=wb_max)
-                    filtered_wb = df_waybills[df_waybills["Trip Start Date"].dt.date == wb_filter_date]
-                else:
-                    filtered_wb = df_waybills
-                    wb_filter_date = date.today()
+            st.subheader("📜 Site History & CPD Trend")
+            st.write(f"Select a site below to see its supply and CPD history within {selected_cycle}.")
+            if is_admin:
+                history_site = st.selectbox("Select Site ID to view history:", sorted(filtered_math_df["Site ID"].unique().tolist()))
+                site_hist_df = filtered_math_df[filtered_math_df["Site ID"] == history_site].sort_values("Supply Date")
+                hist_cols = ["Supply Date", "Type of supply", "Total QTY Supplied", "Total QTY Supplied (MT)",
+                             "Total_Consumed", "Days_Diff", "Estimated CPD", "Approved CPD",
+                             "Approved CPD (Effective)", "CPD Variance",
+                             "Variance Status", "CPD Reason", "Reading Check"]
+                hist_view = site_hist_df[[c for c in hist_cols if c in site_hist_df.columns]].copy()
+                if "Total QTY Supplied (MT)" in hist_view.columns:
+                    hist_view["Total QTY Supplied (MT)"] = hist_view["Total QTY Supplied (MT)"].round(2)
+                st.dataframe(hist_view, hide_index=True, use_container_width=True)
+                if not site_hist_df.empty:
+                    chart_data = site_hist_df[["Supply Date", "Estimated CPD", "Approved CPD"]].melt(
+                        id_vars="Supply Date", value_vars=["Estimated CPD", "Approved CPD"],
+                        var_name="CPD Type", value_name="Value")
+                    fig_hist = px.line(chart_data, x="Supply Date", y="Value", color="CPD Type",
+                                       markers=True, title=f"CPD History for {history_site}")
+                    st.plotly_chart(fig_hist, use_container_width=True)
             else:
-                filtered_wb = pd.DataFrame()
-                wb_filter_date = date.today()
-
-            if not filtered_wb.empty and "Supplied QTY (L)" in filtered_wb.columns:
-                filtered_wb = filtered_wb.copy()
-                filtered_wb["Supplied QTY (MT)"] = (
-                    pd.to_numeric(filtered_wb["Supplied QTY (L)"], errors="coerce").fillna(0)
-                    / LITRES_PER_MT
-                ).round(2)
-
-            if not df_waybills.empty:
-                if filtered_wb.empty:
-                    st.info("No waybills logged for the selected date.")
-                else:
-                    wb_cols_show = ["Waybill Number", "Truck Number", "Driver Name", "Trip Start Date",
-                                    "Trip End Date", "Initial QTY (L)", "Loaded QTY (L)", "Loaded QTY (Kg)",
-                                    "Supplied QTY (L)", "Supplied QTY (MT)", "Remaining QTY (L)",
-                                    "Delivery Difference (L)",
-                                    "Prev Remaining QTY (L)", "Mapped Sites", "Supplied Sites",
-                                    "Site Variance", "Truck Variance Status"]
-                    final_wb_show = [c for c in wb_cols_show if c in filtered_wb.columns]
-
-                    def highlight_truck_var(val):
-                        text = str(val)
-                        if "Variance" in text:
-                            return "background-color: #ffcccc; font-weight: bold;"
-                        if "✅" in text:
-                            return "background-color: #d4edda;"
-                        return ""
-
-                    styled_wb = filtered_wb[final_wb_show].style
-                    if "Truck Variance Status" in final_wb_show:
-                        apply_map = getattr(styled_wb, "map", None) or styled_wb.applymap
-                        apply_map(highlight_truck_var, subset=["Truck Variance Status"])
-
-                    st.dataframe(styled_wb, use_container_width=True, hide_index=True)
-
-                    w_col1, w_col2, w_col3, w_col4, w_col5 = st.columns(5)
-                    w_col1.metric("Total Trucks Dispatched", len(filtered_wb))
-                    if "Loaded QTY (L)" in filtered_wb.columns:
-                        loaded_l = float(filtered_wb["Loaded QTY (L)"].sum())
-                        w_col2.metric("Total Fuel Dispatched (L)", f"{loaded_l:,.2f} L")
-                        w_col3.metric("Total Fuel Dispatched (MT)", f"{loaded_l / LITRES_PER_MT:,.2f} MT",
-                                      help=f"Litres ÷ {LITRES_PER_MT:,}")
-                    if "Loaded QTY (Kg)" in filtered_wb.columns:
-                        w_col4.metric("Total Fuel Dispatched (Kg)", f"{filtered_wb['Loaded QTY (Kg)'].sum():,.2f} Kg")
-                    if "Supplied Sites" in filtered_wb.columns and "Mapped Sites" in filtered_wb.columns:
-                        total_mapped = int(filtered_wb["Mapped Sites"].sum())
-                        total_supplied_wb = int(filtered_wb["Supplied Sites"].sum())
-                        w_col5.metric("Sites: Mapped vs Supplied", f"{total_supplied_wb} / {total_mapped}")
-            else:
-                st.info("No waybills have been logged yet. Use the sidebar to add the first one!")
-
-        # ---------- EXPORT ----------
-        st.markdown("---")
-        st.subheader("📥 Export Data to Excel")
-        st.write("Download the currently filtered data for your records.")
-
-        if is_admin:
-            col_exp1, col_exp2 = st.columns(2)
-        else:
-            col_exp1 = st.container()
-
-        with col_exp1:
-            st.markdown("**1. Site Supply Data**")
-            st.caption(
-                "The download has one row per supply record in 'Site Supplies', with "
-                "'Supply Cycle' and the site's total for that cycle in litres and MT next to "
-                "Site ID, plus 'Site Total (All Cycles)' showing the site's full total across "
-                "every cycle so a single matched row always gives the complete figure. "
-                "'CPD Calculated (This Supply)' keeps the CPD every supply produced from the "
-                "site's previous supply, whichever cycle that supply came from. "
-                "The 'Site Totals' sheet has one row per site and supply cycle; the "
-                "'CPD by Supply' sheet gives each site one column per supply (CPD Oct 1, "
-                "CPD Oct 2, ... CPD Nov 1) so the whole CPD history reads across."
-            )
-            drop_cols = ["_status_key"] if is_admin else ["_status_key", "Approved CPD"]
-            export_supply_df = fmt_date_cols(
-                filtered_math_df, ["Supply Date", "Prev_Supply_Date"]
-            ).drop(columns=drop_cols, errors="ignore")
-            export_supply_df = export_supply_df.rename(columns={
-                "Estimated CPD": "CPD Calculated (This Supply)",
-                "Prev_Supply_Date": "Previous Supply Date",
-                "Days_Diff": "Days Since Previous Supply",
-                "Approved CPD (Effective)": "Approved CPD Used",
-                "CPD Reason": "CPD Not Calculated Because",
-            })
-
-            if {"Site ID", "Total QTY Supplied"} <= set(export_supply_df.columns):
-                cycle_cols = [c for c in ["Site ID", "Supply Cycle"] if c in export_supply_df.columns]
-                site_total_l = export_supply_df.groupby(cycle_cols)["Total QTY Supplied"].transform("sum")
-                export_supply_df["Site Total Supplied (L)"] = site_total_l.round(2)
-                export_supply_df["Site Total Supplied (MT)"] = (site_total_l / LITRES_PER_MT).round(2)
-                site_all_l = export_supply_df.groupby("Site ID")["Total QTY Supplied"].transform("sum")
-                export_supply_df["Site Total (All Cycles) (L)"] = site_all_l.round(2)
-                export_supply_df["Site Total (All Cycles) (MT)"] = (site_all_l / LITRES_PER_MT).round(2)
-                export_cols = list(export_supply_df.columns)
-                anchor = "Supply Cycle" if "Supply Cycle" in export_cols else "Site ID"
-                insert_at = export_cols.index(anchor) + 1 if anchor in export_cols else len(export_cols)
-                new_cols = ["Site Total Supplied (L)", "Site Total Supplied (MT)",
-                            "Site Total (All Cycles) (L)", "Site Total (All Cycles) (MT)"]
-                export_cols = [c for c in export_cols if c not in new_cols]
-                for offset, cname in enumerate(new_cols):
-                    export_cols.insert(insert_at + offset, cname)
-                export_supply_df = export_supply_df[export_cols]
-
-                cpd_cols = [c for c in ("CPD Calculated (This Supply)", "Approved CPD Used",
-                                        "CPD Variance", "Variance Status", "CPD Not Calculated Because",
-                                        "Previous Supply Date", "Days Since Previous Supply")
-                            if c in export_supply_df.columns]
-                if cpd_cols:
-                    rest = [c for c in export_supply_df.columns if c not in cpd_cols]
-                    anchor = next((c for c in ("Site Total (All Cycles) (MT)", "Supply Cycle", "Site ID")
-                                   if c in rest), None)
-                    at = rest.index(anchor) + 1 if anchor else len(rest)
-                    export_supply_df = export_supply_df[rest[:at] + cpd_cols + rest[at:]]
-
-            group_cols = [c for c in ["Site ID", "Supply Cycle"] if c in filtered_math_df.columns]
-            site_agg = {
-                "Supply Records": ("Supply Date", "count"),
-                "First Supply": ("Supply Date", "min"),
-                "Last Supply": ("Supply Date", "max"),
-                "Total Supplied (L)": ("Total QTY Supplied", "sum"),
-                "Total Supplied (MT)": ("Total QTY Supplied (MT)", "sum"),
-            }
-            for cname in ["Region", "Cluster", "Zones", "Type of supply"]:
-                if cname in filtered_math_df.columns:
-                    site_agg[cname] = (cname, "last")
-            for src, label in [("Estimated CPD", "CPD Calculated (Latest in Cycle)"),
-                               ("Approved CPD (Effective)", "Approved CPD Used"),
-                               ("CPD Variance", "CPD Variance"),
-                               ("Variance Status", "Variance Status"),
-                               ("CPD Reason", "CPD Not Calculated Because")]:
-                if src in filtered_math_df.columns:
-                    site_agg[label] = (src, "last")
-
-            site_totals_df = (
-                filtered_math_df.sort_values("Supply Date")
-                .groupby(group_cols, dropna=False)
-                .agg(**site_agg)
-                .reset_index()
-            )
-            if "Supply Cycle" in site_totals_df.columns:
-                site_totals_df["__cycle_sort__"] = pd.to_datetime(
-                    site_totals_df["Supply Cycle"], format="%b %Y", errors="coerce"
+                st.subheader("📜 Site Supply History")
+                history_site = st.selectbox("Select Site ID to view history:", sorted(filtered_math_df["Site ID"].unique().tolist()))
+                site_hist_df = filtered_math_df[filtered_math_df["Site ID"] == history_site].sort_values("Supply Date").copy()
+                site_hist_df["Total QTY Supplied"] = (
+                    num_col(site_hist_df, "QTY supplied Tank 1")
+                    + num_col(site_hist_df, "QTY supplied Tank 2")
                 )
-                site_totals_df = (
-                    site_totals_df.sort_values(["__cycle_sort__", "Total Supplied (L)"],
-                                               ascending=[True, False])
-                    .drop(columns="__cycle_sort__")
-                )
-            else:
-                site_totals_df = site_totals_df.sort_values("Total Supplied (L)", ascending=False)
-            site_totals_df["Total Supplied (L)"] = site_totals_df["Total Supplied (L)"].round(2)
-            site_totals_df["Total Supplied (MT)"] = site_totals_df["Total Supplied (MT)"].round(2)
-            all_cycles_l = filtered_math_df.groupby("Site ID")["Total QTY Supplied"].sum()
-            site_totals_df["Total (All Cycles) (L)"] = site_totals_df["Site ID"].map(all_cycles_l).round(2)
-            site_totals_df["Total (All Cycles) (MT)"] = (
-                site_totals_df["Site ID"].map(all_cycles_l) / LITRES_PER_MT
+                site_hist_df["Total QTY Supplied (MT)"] = site_hist_df["Total QTY Supplied"] / LITRES_PER_MT
+                hist_cols = ["Supply Date", "Type of supply", "QTY supplied Tank 1", "QTY supplied Tank 2",
+                             "Total QTY Supplied", "Total QTY Supplied (MT)", "Bobtail number"]
+                hist_view = site_hist_df[[c for c in hist_cols if c in site_hist_df.columns]].copy()
+                hist_view["Total QTY Supplied (MT)"] = hist_view["Total QTY Supplied (MT)"].round(2)
+                st.dataframe(hist_view, hide_index=True, use_container_width=True)
+    
+            st.markdown("---")
+            st.subheader(f"📋 Current Status — {selected_cycle} (Latest Record per Site)")
+            df_latest = filtered_math_df.sort_values("Supply Date").drop_duplicates(
+                subset=["Site ID", "Supply Cycle"], keep="last"
+            ).copy()
+            cycle_key = ["Site ID", "Supply Cycle"]
+            cycle_keys = list(zip(df_latest["Site ID"], df_latest["Supply Cycle"]))
+            site_total_map = filtered_math_df.groupby(cycle_key)["Total QTY Supplied"].sum()
+            cycle_count_map = filtered_math_df.groupby(cycle_key)["Supply Date"].count()
+            df_latest["Supplies in Cycle"] = [int(cycle_count_map.get(k, 0)) for k in cycle_keys]
+            df_latest["Site Total Supplied (L)"] = [
+                round(float(site_total_map.get(k, 0.0)), 2) for k in cycle_keys
+            ]
+            df_latest["Site Total Supplied (MT)"] = (
+                df_latest["Site Total Supplied (L)"] / LITRES_PER_MT
             ).round(2)
-            site_total_order = [c for c in ["Site ID", "Supply Cycle"] if c in site_totals_df.columns] + [
-                c for c in ["Region", "Cluster", "Zones", "Type of supply"] if c in site_totals_df.columns
-            ] + ["Supply Records", "First Supply", "Last Supply",
-                 "Total Supplied (L)", "Total Supplied (MT)",
-                 "Total (All Cycles) (L)", "Total (All Cycles) (MT)",
-                 "CPD Calculated (Latest in Cycle)", "Approved CPD Used", "CPD Variance",
-                 "Variance Status", "CPD Not Calculated Because"]
-            site_total_order = [c for c in site_total_order if c in site_totals_df.columns]
-            site_totals_df = fmt_date_cols(
-                site_totals_df[site_total_order], ["First Supply", "Last Supply"]
-            )
-
-            # One column per supply, numbered inside its cycle (CPD Oct 1,
-            # CPD Oct 2, ... CPD Nov 1). Numbering is built on all loaded
-            # supplies so the label still means the same delivery after the
-            # date filter narrows the report.
-            cpd_by_supply_df = pd.DataFrame()
-            if is_admin and not filtered_math_df.empty and "Estimated CPD" in filtered_math_df.columns:
-                all_supplies = df_math[["Site ID", "Supply Cycle", "Supply Date"]].copy()
-                all_supplies["__cycle_start__"] = pd.to_datetime(
-                    all_supplies["Supply Cycle"], format="%b %Y", errors="coerce"
+    
+            if is_admin:
+                display_cols = ["Site ID", "Region", "Cluster", "Zones", "Supply Cycle", "Supplies in Cycle",
+                                "Type of supply", "Total QTY Supplied",
+                                "Total QTY Supplied (MT)",
+                                "Site Total Supplied (L)", "Site Total Supplied (MT)",
+                                "Total QTY Before Supply", "Approved CPD", "Estimated CPD", "CPD Variance",
+                                "Variance Status", "Supply Date", "Estimated Next Supply Date", "Supply Alert",
+                                "Bobtail number"]
+            else:
+                display_cols = ["Site ID", "Region", "Cluster", "Zones", "Supply Cycle", "Supplies in Cycle",
+                                "Type of supply",
+                                "QTY supplied Tank 1", "QTY supplied Tank 2", "Total QTY Supplied",
+                                "Total QTY Supplied (MT)",
+                                "Site Total Supplied (L)", "Site Total Supplied (MT)",
+                                "Supply Date", "Bobtail number"]
+    
+            status_view_df = df_latest[[c for c in display_cols if c in df_latest.columns]].copy()
+            if "Total QTY Supplied (MT)" in status_view_df.columns:
+                status_view_df["Total QTY Supplied (MT)"] = status_view_df["Total QTY Supplied (MT)"].round(2)
+            st.dataframe(status_view_df, use_container_width=True, hide_index=True)
+    
+            # ---------- WAYBILL TRACKER (Admin only) ----------
+            if is_admin:
+                st.markdown("---")
+                st.subheader(f"🚛 Waybill Tracker — {selected_cycle} Supply Window")
+                if not cycle_waybills.empty:
+                    valid_wb_dates = cycle_waybills["Trip Start Date"].dropna() if "Trip Start Date" in cycle_waybills.columns else pd.Series(dtype="datetime64[ns]")
+                    if not valid_wb_dates.empty:
+                        wb_min = valid_wb_dates.min().date()
+                        wb_max = valid_wb_dates.max().date()
+                        wb_filter_date = st.date_input("Filter Waybills by Trip Start Date", value=wb_max,
+                                                       min_value=wb_min, max_value=wb_max)
+                        filtered_wb = cycle_waybills[cycle_waybills["Trip Start Date"].dt.date == wb_filter_date]
+                    else:
+                        filtered_wb = cycle_waybills
+                        wb_filter_date = date.today()
+                else:
+                    filtered_wb = pd.DataFrame()
+                    wb_filter_date = date.today()
+    
+                if not filtered_wb.empty and "Supplied QTY (L)" in filtered_wb.columns:
+                    filtered_wb = filtered_wb.copy()
+                    filtered_wb["Supplied QTY (MT)"] = (
+                        pd.to_numeric(filtered_wb["Supplied QTY (L)"], errors="coerce").fillna(0)
+                        / LITRES_PER_MT
+                    ).round(2)
+    
+                if not cycle_waybills.empty:
+                    if filtered_wb.empty:
+                        st.info("No waybills logged for the selected date.")
+                    else:
+                        wb_cols_show = ["Waybill Number", "Truck Number", "Driver Name", "Trip Start Date",
+                                        "Trip End Date", "Initial QTY (L)", "Loaded QTY (L)", "Loaded QTY (Kg)",
+                                        "Supplied QTY (L)", "Supplied QTY (MT)", "Remaining QTY (L)",
+                                        "Delivery Difference (L)",
+                                        "Prev Remaining QTY (L)", "Mapped Sites", "Supplied Sites",
+                                        "Site Variance", "Truck Variance Status"]
+                        final_wb_show = [c for c in wb_cols_show if c in filtered_wb.columns]
+    
+                        def highlight_truck_var(val):
+                            text = str(val)
+                            if "Variance" in text:
+                                return "background-color: #ffcccc; font-weight: bold;"
+                            if "✅" in text:
+                                return "background-color: #d4edda;"
+                            return ""
+    
+                        styled_wb = filtered_wb[final_wb_show].style
+                        if "Truck Variance Status" in final_wb_show:
+                            apply_map = getattr(styled_wb, "map", None) or styled_wb.applymap
+                            apply_map(highlight_truck_var, subset=["Truck Variance Status"])
+    
+                        st.dataframe(styled_wb, use_container_width=True, hide_index=True)
+    
+                        w_col1, w_col2, w_col3, w_col4, w_col5 = st.columns(5)
+                        w_col1.metric("Total Trucks Dispatched", len(filtered_wb))
+                        if "Loaded QTY (L)" in filtered_wb.columns:
+                            loaded_l = float(filtered_wb["Loaded QTY (L)"].sum())
+                            w_col2.metric("Total Fuel Dispatched (L)", f"{loaded_l:,.2f} L")
+                            w_col3.metric("Total Fuel Dispatched (MT)", f"{loaded_l / LITRES_PER_MT:,.2f} MT",
+                                          help=f"Litres ÷ {LITRES_PER_MT:,}")
+                        if "Loaded QTY (Kg)" in filtered_wb.columns:
+                            w_col4.metric("Total Fuel Dispatched (Kg)", f"{filtered_wb['Loaded QTY (Kg)'].sum():,.2f} Kg")
+                        if "Supplied Sites" in filtered_wb.columns and "Mapped Sites" in filtered_wb.columns:
+                            total_mapped = int(filtered_wb["Mapped Sites"].sum())
+                            total_supplied_wb = int(filtered_wb["Supplied Sites"].sum())
+                            w_col5.metric("Sites: Mapped vs Supplied", f"{total_supplied_wb} / {total_mapped}")
+                else:
+                    st.info(f"No waybills fall inside the {selected_cycle} supply window. Use the sidebar to add one.")
+    
+            # ---------- EXPORT ----------
+            st.markdown("---")
+            st.subheader("📥 Export Data to Excel")
+            st.write("Download the currently filtered data for your records.")
+    
+            if is_admin:
+                col_exp1, col_exp2 = st.columns(2)
+            else:
+                col_exp1 = st.container()
+    
+            with col_exp1:
+                st.markdown("**1. Site Supply Data**")
+                st.caption(
+                    f"The download contains only {selected_cycle}. 'Site Supplies' has one row per supply "
+                    "with that cycle's site total in litres and MT. 'CPD Calculated (This Supply)' uses "
+                    "the previous reading even when it belongs to an earlier cycle. 'CPD Validation Queue' "
+                    "lists the cycle's CPD changes with Pending/Checked status, and 'CPD by Supply' includes "
+                    "the queue status for each site."
                 )
-                all_supplies = all_supplies.sort_values(["Site ID", "Supply Date"])
-                all_supplies["__seq__"] = (
-                    all_supplies.groupby(["Site ID", "Supply Cycle"], dropna=False).cumcount() + 1
-                )
-                month_abbr = (
-                    all_supplies["Supply Cycle"].fillna("").astype(str)
-                    .str.extract(r"^([A-Za-z]{3})", expand=False).fillna("")
-                )
-                all_supplies["__col__"] = np.where(
-                    month_abbr != "",
-                    "CPD " + month_abbr + " " + all_supplies["__seq__"].astype(str),
-                    "CPD " + all_supplies["__seq__"].astype(str),
-                )
-                hist = filtered_math_df.join(
-                    all_supplies[["__cycle_start__", "__seq__", "__col__"]]
-                ).sort_values(["Site ID", "Supply Date"])
-
-                col_order = (
-                    hist[["__col__", "__cycle_start__", "__seq__"]]
-                    .drop_duplicates("__col__")
-                    .assign(__no_cycle__=lambda x: x["__cycle_start__"].isna())
-                    .sort_values(["__no_cycle__", "__cycle_start__", "__seq__"])["__col__"]
-                    .tolist()
-                )
-                pivot = hist.pivot_table(
-                    index="Site ID", columns="__col__", values="Estimated CPD", aggfunc="first"
-                )
-                pivot = pivot.reindex(columns=[c for c in col_order if c in pivot.columns]).round(1)
-
-                meta_cols = [c for c in ("Region", "Cluster", "Zones") if c in hist.columns]
-                meta = hist.groupby("Site ID").agg(**{c: (c, "last") for c in meta_cols})
-                cpd_by_supply_df = meta.join(pivot).reset_index()
-                cpd_by_supply_df["Latest CPD"] = (
-                    cpd_by_supply_df["Site ID"]
-                    .map(hist.groupby("Site ID")["Estimated CPD"].last()).round(1)
-                )
-                cpd_by_supply_df["Approved CPD"] = (
-                    cpd_by_supply_df["Site ID"]
-                    .map(hist.groupby("Site ID")["Approved CPD (Effective)"].last()).round(1)
-                )
-                if not filtered_sites.empty and {"Site ID", "Variance Status"} <= set(filtered_sites.columns):
-                    status_by_site = (
-                        filtered_sites.drop_duplicates("Site ID")
-                        .set_index("Site ID")["Variance Status"]
+                drop_cols = ["_status_key", "__cycle_sort__", "doc_id"]
+                if not is_admin:
+                    drop_cols.append("Approved CPD")
+                export_supply_df = fmt_date_cols(
+                    filtered_math_df, ["Supply Date", "Prev_Supply_Date"]
+                ).drop(columns=drop_cols, errors="ignore").copy()
+                if is_admin and "doc_id" in filtered_math_df.columns:
+                    queue_status_by_doc = (
+                        filtered_math_df.set_index("doc_id")["CPD Review Status"]
+                        if "CPD Review Status" in filtered_math_df.columns
+                        else pd.Series(dtype=object)
                     )
-                    cpd_by_supply_df["Variance Status"] = (
-                        cpd_by_supply_df["Site ID"].map(status_by_site)
+                    export_supply_df["CPD Validation Queue"] = (
+                        filtered_math_df["doc_id"].map(queue_status_by_doc).fillna("")
                     )
-                cpd_by_supply_df = cpd_by_supply_df.sort_values("Site ID").reset_index(drop=True)
-
-            output_supply = io.BytesIO()
-            with pd.ExcelWriter(output_supply, engine="openpyxl") as writer:
-                export_supply_df.to_excel(writer, index=False, sheet_name="Site Supplies")
-                site_totals_df.to_excel(writer, index=False, sheet_name="Site Totals")
-                if not cpd_by_supply_df.empty:
-                    cpd_by_supply_df.to_excel(writer, index=False, sheet_name="CPD by Supply")
-                pd.DataFrame({
-                    "Item": ["App version", "Report generated", "Date range", "Litres per MT",
-                             "Supply cycle basis"],
-                    "Value": [APP_VERSION, datetime.now().strftime("%Y-%m-%d %H:%M"),
-                              f"{start_date} to {end_date}", LITRES_PER_MT,
-                              "Month in 'Type of supply' (e.g. Oct 3rd Supply)"],
-                }).to_excel(writer, index=False, sheet_name="Report Info")
-                if is_admin and not filtered_sites.empty:
-                    fmt_date_cols(filtered_sites.drop(columns=["Supply Cohort Key"], errors="ignore"),
-                                  ["Last Supply Date"]).to_excel(
-                        writer, index=False, sheet_name="Consumption Status")
-
-            st.download_button(
-                label="📥 Download Site Supply Data (.xlsx)",
-                data=output_supply.getvalue(),
-                file_name=f"site_supplies_{start_date}_to_{end_date}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            )
-
-        if is_admin:
-            with col_exp2:
-                st.markdown("**2. Waybill Data**")
-                if not filtered_wb.empty:
-                    export_wb_df = fmt_date_cols(filtered_wb, ["Trip Start Date", "Trip End Date"])
-
-                    output_wb = io.BytesIO()
-                    with pd.ExcelWriter(output_wb, engine="openpyxl") as writer:
-                        export_wb_df.to_excel(writer, index=False, sheet_name="Waybills")
-
-                    st.download_button(
-                        label="📥 Download Waybill Data (.xlsx)",
-                        data=output_wb.getvalue(),
-                        file_name=f"waybills_{wb_filter_date}.xlsx",
-                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                export_supply_df = export_supply_df.rename(columns={
+                    "Estimated CPD": "CPD Calculated (This Supply)",
+                    "Prev_Supply_Date": "Previous Supply Date",
+                    "Days_Diff": "Days Since Previous Supply",
+                    "Approved CPD (Effective)": "Approved CPD Used",
+                    "CPD Reason": "CPD Not Calculated Because",
+                })
+    
+                if {"Site ID", "Total QTY Supplied"} <= set(export_supply_df.columns):
+                    cycle_cols = [c for c in ["Site ID", "Supply Cycle"] if c in export_supply_df.columns]
+                    site_total_l = export_supply_df.groupby(cycle_cols)["Total QTY Supplied"].transform("sum")
+                    export_supply_df["Site Total Supplied (L)"] = site_total_l.round(2)
+                    export_supply_df["Site Total Supplied (MT)"] = (site_total_l / LITRES_PER_MT).round(2)
+                    export_cols = list(export_supply_df.columns)
+                    anchor = "Supply Cycle" if "Supply Cycle" in export_cols else "Site ID"
+                    insert_at = export_cols.index(anchor) + 1 if anchor in export_cols else len(export_cols)
+                    new_cols = ["Site Total Supplied (L)", "Site Total Supplied (MT)"]
+                    export_cols = [c for c in export_cols if c not in new_cols]
+                    for offset, cname in enumerate(new_cols):
+                        export_cols.insert(insert_at + offset, cname)
+                    export_supply_df = export_supply_df[export_cols]
+    
+                    cpd_cols = [c for c in ("CPD Calculated (This Supply)", "Approved CPD Used",
+                                            "CPD Variance", "Variance Status", "CPD Not Calculated Because",
+                                            "Previous Supply Date", "Days Since Previous Supply")
+                                if c in export_supply_df.columns]
+                    if cpd_cols:
+                        rest = [c for c in export_supply_df.columns if c not in cpd_cols]
+                        anchor = next((c for c in ("Site Total Supplied (MT)", "Supply Cycle", "Site ID")
+                                       if c in rest), None)
+                        at = rest.index(anchor) + 1 if anchor else len(rest)
+                        export_supply_df = export_supply_df[rest[:at] + cpd_cols + rest[at:]]
+    
+                group_cols = [c for c in ["Site ID", "Supply Cycle"] if c in filtered_math_df.columns]
+                site_agg = {
+                    "Supply Records": ("Supply Date", "count"),
+                    "First Supply": ("Supply Date", "min"),
+                    "Last Supply": ("Supply Date", "max"),
+                    "Total Supplied (L)": ("Total QTY Supplied", "sum"),
+                    "Total Supplied (MT)": ("Total QTY Supplied (MT)", "sum"),
+                }
+                for cname in ["Region", "Cluster", "Zones", "Type of supply"]:
+                    if cname in filtered_math_df.columns:
+                        site_agg[cname] = (cname, "last")
+                for src, label in [("Estimated CPD", "CPD Calculated (Latest in Cycle)"),
+                                   ("Approved CPD (Effective)", "Approved CPD Used"),
+                                   ("CPD Variance", "CPD Variance"),
+                                   ("Variance Status", "Variance Status"),
+                                   ("CPD Reason", "CPD Not Calculated Because")]:
+                    if src in filtered_math_df.columns:
+                        site_agg[label] = (src, "last")
+    
+                site_totals_df = (
+                    filtered_math_df.sort_values("Supply Date")
+                    .groupby(group_cols, dropna=False)
+                    .agg(**site_agg)
+                    .reset_index()
+                )
+                if "Supply Cycle" in site_totals_df.columns:
+                    site_totals_df["__cycle_sort__"] = pd.to_datetime(
+                        site_totals_df["Supply Cycle"], format="%b %Y", errors="coerce"
+                    )
+                    site_totals_df = (
+                        site_totals_df.sort_values(["__cycle_sort__", "Total Supplied (L)"],
+                                                   ascending=[True, False])
+                        .drop(columns="__cycle_sort__")
                     )
                 else:
-                    st.info("No waybill data available to download.")
+                    site_totals_df = site_totals_df.sort_values("Total Supplied (L)", ascending=False)
+                site_totals_df["Total Supplied (L)"] = site_totals_df["Total Supplied (L)"].round(2)
+                site_totals_df["Total Supplied (MT)"] = site_totals_df["Total Supplied (MT)"].round(2)
+                site_total_order = [c for c in ["Site ID", "Supply Cycle"] if c in site_totals_df.columns] + [
+                    c for c in ["Region", "Cluster", "Zones", "Type of supply"] if c in site_totals_df.columns
+                ] + ["Supply Records", "First Supply", "Last Supply",
+                     "Total Supplied (L)", "Total Supplied (MT)",
+                     "CPD Calculated (Latest in Cycle)", "Approved CPD Used", "CPD Variance",
+                     "Variance Status", "CPD Not Calculated Because"]
+                site_total_order = [c for c in site_total_order if c in site_totals_df.columns]
+                site_totals_df = fmt_date_cols(
+                    site_totals_df[site_total_order], ["First Supply", "Last Supply"]
+                )
+    
+                # One column per supply, numbered inside its cycle (CPD Oct 1,
+                # CPD Oct 2, ... CPD Nov 1). Numbering is built on all loaded
+                # supplies so the label still means the same delivery after the
+                # date filter narrows the report.
+                cpd_by_supply_df = pd.DataFrame()
+                if is_admin and not filtered_math_df.empty and "Estimated CPD" in filtered_math_df.columns:
+                    all_supplies = dashboard_math_df[["Site ID", "Supply Cycle", "Supply Date"]].copy()
+                    all_supplies["__cycle_start__"] = pd.to_datetime(
+                        all_supplies["Supply Cycle"], format="%b %Y", errors="coerce"
+                    )
+                    all_supplies = all_supplies.sort_values(["Site ID", "Supply Date"])
+                    all_supplies["__seq__"] = (
+                        all_supplies.groupby(["Site ID", "Supply Cycle"], dropna=False).cumcount() + 1
+                    )
+                    month_abbr = (
+                        all_supplies["Supply Cycle"].fillna("").astype(str)
+                        .str.extract(r"^([A-Za-z]{3})", expand=False).fillna("")
+                    )
+                    all_supplies["__col__"] = np.where(
+                        month_abbr != "",
+                        "CPD " + month_abbr + " " + all_supplies["__seq__"].astype(str),
+                        "CPD " + all_supplies["__seq__"].astype(str),
+                    )
+                    hist = filtered_math_df.join(
+                        all_supplies[["__cycle_start__", "__seq__", "__col__"]]
+                    ).sort_values(["Site ID", "Supply Date"])
+    
+                    col_order = (
+                        hist[["__col__", "__cycle_start__", "__seq__"]]
+                        .drop_duplicates("__col__")
+                        .assign(__no_cycle__=lambda x: x["__cycle_start__"].isna())
+                        .sort_values(["__no_cycle__", "__cycle_start__", "__seq__"])["__col__"]
+                        .tolist()
+                    )
+                    pivot = hist.pivot_table(
+                        index="Site ID", columns="__col__", values="Estimated CPD", aggfunc="first"
+                    )
+                    pivot = pivot.reindex(columns=[c for c in col_order if c in pivot.columns]).round(1)
+    
+                    meta_cols = [c for c in ("Region", "Cluster", "Zones") if c in hist.columns]
+                    meta = hist.groupby("Site ID").agg(**{c: (c, "last") for c in meta_cols})
+                    cpd_by_supply_df = meta.join(pivot).reset_index()
+                    cpd_by_supply_df["Latest CPD"] = (
+                        cpd_by_supply_df["Site ID"]
+                        .map(hist.groupby("Site ID")["Estimated CPD"].last()).round(1)
+                    )
+                    cpd_by_supply_df["Approved CPD"] = (
+                        cpd_by_supply_df["Site ID"]
+                        .map(hist.groupby("Site ID")["Approved CPD (Effective)"].last()).round(1)
+                    )
+                    if not filtered_sites.empty and {"Site ID", "Variance Status"} <= set(filtered_sites.columns):
+                        status_by_site = (
+                            filtered_sites.drop_duplicates("Site ID")
+                            .set_index("Site ID")["Variance Status"]
+                        )
+                        cpd_by_supply_df["Variance Status"] = (
+                            cpd_by_supply_df["Site ID"].map(status_by_site)
+                        )
+                    if "CPD Review Status" in hist.columns:
+                        cpd_by_supply_df["CPD Validation Queue"] = (
+                            cpd_by_supply_df["Site ID"]
+                            .map(hist.sort_values("Supply Date").groupby("Site ID")["CPD Review Status"].last())
+                            .fillna("")
+                        )
+                    cpd_by_supply_df = cpd_by_supply_df.sort_values("Site ID").reset_index(drop=True)
+    
+                export_queue_df = build_cpd_validation_queue(
+                    df_math, cycle_label=selected_cycle, include_checked=True
+                )
+                export_queue_df = fmt_date_cols(
+                    export_queue_df.rename(columns={"doc_id": "Supply Record ID"}).drop(columns=["doc_id"], errors="ignore"),
+                    ["Queue Date", "Updated At", "Supply Date"],
+                )
+                if export_queue_df.empty:
+                    export_queue_df = pd.DataFrame(columns=[
+                        "CPD Validation Queue", "Queue Date", "Updated At", "Site ID", "Supply Cycle",
+                        "Supply Date", "Previous CPD", "Updated CPD", "CPD Change", "Update Source",
+                        "Updated By", "Review Status", "Validation Note", "Supply Record ID",
+                    ])
+    
+                output_supply = io.BytesIO()
+                with pd.ExcelWriter(output_supply, engine="openpyxl") as writer:
+                    export_supply_df.to_excel(writer, index=False, sheet_name="Site Supplies")
+                    site_totals_df.to_excel(writer, index=False, sheet_name="Site Totals")
+                    if not cpd_by_supply_df.empty:
+                        cpd_by_supply_df.to_excel(writer, index=False, sheet_name="CPD by Supply")
+                    export_queue_df.to_excel(writer, index=False, sheet_name="CPD Validation Queue")
+                    pd.DataFrame({
+                        "Item": ["App version", "Report generated", "Date range", "Supply cycle", "Litres per MT",
+                                 "Supply cycle basis"],
+                        "Value": [APP_VERSION, datetime.now().strftime("%Y-%m-%d %H:%M"),
+                                  f"{start_date} to {end_date}", selected_cycle, LITRES_PER_MT,
+                                  "Month in 'Type of supply' (e.g. Oct 3rd Supply)"],
+                    }).to_excel(writer, index=False, sheet_name="Report Info")
+                    if is_admin and not filtered_sites.empty:
+                        fmt_date_cols(filtered_sites.drop(columns=["Supply Cohort Key"], errors="ignore"),
+                                      ["Last Supply Date"]).to_excel(
+                            writer, index=False, sheet_name="Consumption Status")
+    
+                st.download_button(
+                    label="📥 Download Site Supply Data (.xlsx)",
+                    data=output_supply.getvalue(),
+                    file_name=f"site_supplies_{selected_cycle.replace(' ', '_')}_{start_date}_to_{end_date}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+    
+            if is_admin:
+                with col_exp2:
+                    st.markdown("**2. Waybill Data**")
+                    if not filtered_wb.empty:
+                        export_wb_df = fmt_date_cols(filtered_wb, ["Trip Start Date", "Trip End Date"])
+    
+                        output_wb = io.BytesIO()
+                        with pd.ExcelWriter(output_wb, engine="openpyxl") as writer:
+                            export_wb_df.to_excel(writer, index=False, sheet_name="Waybills")
+    
+                        st.download_button(
+                            label="📥 Download Waybill Data (.xlsx)",
+                            data=output_wb.getvalue(),
+                            file_name=f"waybills_{wb_filter_date}.xlsx",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        )
+                    else:
+                        st.info("No waybill data available to download.")
+    
+    else:
+        st.info("👆 Database is empty. Use the sidebar to upload an Excel file or add manual entries!")
 
-else:
-    st.info("👆 Database is empty. Use the sidebar to upload an Excel file or add manual entries!")
+with validation_tab:
+    if is_admin:
+        render_cpd_validation_queue()
+    else:
+        st.info("CPD validation and approval are available to Admin users.")
