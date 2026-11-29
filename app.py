@@ -40,7 +40,7 @@ VARIANCE_LABELS = {
 }
 
 COOKIE_TTL_SECONDS = 30 * 24 * 60 * 60
-APP_VERSION = "2026-11-27 restored fuel level and days-left projections in dashboard and downloads"
+APP_VERSION = "2026-11-29 wide CPD history and detailed fuel projection reports"
 LITRES_PER_MT = 1960  # 1 Metric Ton of fuel = 1,960 litres
 CPD_QUEUE_PENDING = "Pending"
 CPD_QUEUE_CHECKED = "Checked"
@@ -1562,6 +1562,136 @@ def prepare_cpd_supply_history(df):
     return out.reset_index(drop=True)
 
 
+def prepare_cpd_history_report(df):
+    identity_columns = ["Site ID", "Region", "Cluster", "Zones"]
+    if df.empty:
+        return pd.DataFrame(columns=identity_columns + ["Latest CPD"])
+
+    out = df.copy()
+    out["Supply Date"] = pd.to_datetime(out["Supply Date"], errors="coerce")
+    out["Estimated CPD"] = pd.to_numeric(out["Estimated CPD"], errors="coerce")
+    if "Supply Cycle" not in out.columns:
+        out["Supply Cycle"], out["__cycle_sort__"] = supply_cycle_parts(
+            get_col(out, "Supply Date"), get_col(out, "Type of supply")
+        )
+    elif "__cycle_sort__" not in out.columns:
+        _, out["__cycle_sort__"] = supply_cycle_parts(
+            get_col(out, "Supply Date"), get_col(out, "Type of supply")
+        )
+
+    type_text = get_col(out, "Type of supply", "").fillna("").astype(str)
+    cycle_text = get_col(out, "Supply Cycle", "").fillna("").astype(str)
+    type_parts = type_text.str.extract(r"^\s*([A-Za-z]+)\s*(\d+)", expand=True)
+    cycle_month = cycle_text.str.extract(r"^\s*([A-Za-z]+)", expand=False)
+    month = type_parts[0].fillna(cycle_month).str[:3].str.title()
+    month = month.where(month.str.lower().isin(CYCLE_MONTHS), "Cycle")
+    ordinal = pd.to_numeric(type_parts[1], errors="coerce")
+    missing_ordinal = ordinal.isna()
+    if missing_ordinal.any():
+        ordinal.loc[missing_ordinal] = (
+            out.loc[missing_ordinal]
+            .groupby(["Site ID", "Supply Cycle"], dropna=False)
+            .cumcount()
+            + 1
+        )
+    ordinal = ordinal.fillna(1).astype(int)
+    out["_cpd_ordinal"] = ordinal
+    base_columns = "CPD " + month + " " + ordinal.astype(str)
+    cycle_counts = out.groupby(base_columns)["Supply Cycle"].nunique()
+    repeated_columns = set(cycle_counts[cycle_counts > 1].index)
+    out["_cpd_column"] = [
+        f"{base} {cycle}" if base in repeated_columns else base
+        for base, cycle in zip(base_columns, cycle_text)
+    ]
+    column_order = (
+        out.sort_values(["__cycle_sort__", "_cpd_ordinal", "Supply Date"], kind="stable")[
+            "_cpd_column"
+        ]
+        .drop_duplicates()
+        .tolist()
+    )
+
+    latest = (
+        out.sort_values(["Site ID", "Supply Date"], kind="stable")
+        .groupby("Site ID", sort=False)
+        .tail(1)
+        .set_index("Site ID")
+    )
+    records = out.sort_values(["Site ID", "Supply Date"], kind="stable").drop_duplicates(
+        ["Site ID", "_cpd_column"], keep="last"
+    )
+    wide = records.pivot(
+        index="Site ID", columns="_cpd_column", values="Estimated CPD"
+    ).reindex(columns=column_order).dropna(axis=1, how="all")
+    column_order = [column for column in column_order if column in wide.columns]
+    report = latest.reindex(columns=identity_columns[1:]).join(wide)
+    latest_cpd = (
+        out[out["Estimated CPD"] > 0]
+        .sort_values(["Site ID", "Supply Date"], kind="stable")
+        .groupby("Site ID", sort=False)
+        .tail(1)
+        .set_index("Site ID")["Estimated CPD"]
+    )
+    report["Latest CPD"] = latest_cpd
+    return (
+        report.reindex(columns=identity_columns[1:] + column_order + ["Latest CPD"])
+        .sort_index()
+        .rename_axis("Site ID")
+        .reset_index()
+    )
+
+
+def prepare_fuel_projection_report(sites_df, projection_date):
+    columns = [
+        "Site ID", "Region", "Cluster", "Zones", "Type of supply", "Supply Cycle",
+        "Last Supply Date", "Days Since Last Supply", "Approved CPD", "CPD",
+        "Avg CPD (history)", "Avg Days Between Supplies", "Qty After Last Supply",
+        "Projected Qty Today", "Projected Days Left", "Estimated Next Supply Date",
+        "Days Until Next",
+    ]
+    if sites_df.empty:
+        return pd.DataFrame(columns=columns)
+
+    out = sites_df.copy()
+    projection_day = pd.Timestamp(projection_date).normalize()
+    out["Last Supply Date"] = pd.to_datetime(get_col(out, "Last Supply Date"), errors="coerce")
+    out["Days Since Last Supply"] = (
+        projection_day - out["Last Supply Date"]
+    ).dt.days.clip(lower=0)
+    for column in (
+        "Approved CPD", "CPD", "Avg CPD (history)", "Avg Days Between Supplies",
+        "Qty After Last Supply",
+    ):
+        out[column] = pd.to_numeric(get_col(out, column), errors="coerce")
+
+    valid = (
+        out["CPD"].gt(0)
+        & out["Qty After Last Supply"].notna()
+        & out["Days Since Last Supply"].notna()
+    )
+    out["Projected Qty Today"] = np.nan
+    out.loc[valid, "Projected Qty Today"] = (
+        out.loc[valid, "Qty After Last Supply"]
+        - out.loc[valid, "CPD"] * out.loc[valid, "Days Since Last Supply"]
+    ).clip(lower=0).round(10)
+    out["Projected Days Left"] = np.nan
+    out.loc[valid, "Projected Days Left"] = (
+        out.loc[valid, "Projected Qty Today"] / out.loc[valid, "CPD"]
+    ).round(2)
+    out["Estimated Next Supply Date"] = pd.to_datetime(
+        get_col(out, "Estimated Next Supply Date"), errors="coerce"
+    )
+    out["Days Until Next"] = (
+        out["Estimated Next Supply Date"] - projection_day
+    ).dt.days
+    out = fmt_date_cols(out, ["Last Supply Date", "Estimated Next Supply Date"])
+    return (
+        out.reindex(columns=columns)
+        .sort_values("Site ID", kind="stable")
+        .reset_index(drop=True)
+    )
+
+
 def prepare_fuel_projection(sites_df, projection_date):
     columns = [
         "Site ID", "Region", "Cluster", "Zones", "Supply Cycle", "Last Supply Date",
@@ -2530,9 +2660,11 @@ with current_dashboard_tab:
                         "supply with that cycle's site total in litres and MT. 'CPD Calculated (This Supply)' "
                         "uses the previous reading even when it belongs to an earlier cycle. 'CPD Validation "
                         "Queue' lists the cycle's CPD changes with Pending/Checked status, 'CPD by Supply' "
-                        "includes the queue status for each site, and 'CPD Supply History' keeps every "
-                        "recorded supply from all cycles with its CPD, approved target, variance and status. "
-                        "'Fuel Projection' recalculates each site's fuel level and days left for the download date."
+                        "includes the queue status for each site. 'CPD History' has one row per site "
+                        "with a column for each calculated supply CPD and the latest positive CPD. "
+                        "'CPD Supply History' keeps every recorded supply from all cycles with its CPD, "
+                        "approved target, variance and status. 'Fuel Projection' uses the requested "
+                        "site-level layout and recalculates fuel and days left for the download date."
                     )
                 else:
                     st.caption(
@@ -2722,8 +2854,12 @@ with current_dashboard_tab:
                 cpd_supply_history_df = (
                     prepare_cpd_supply_history(df_math) if is_admin else pd.DataFrame()
                 )
+                cpd_history_report_df = (
+                    prepare_cpd_history_report(df_math) if is_admin else pd.DataFrame()
+                )
                 export_fuel_projection_df = (
-                    prepare_fuel_projection(filtered_sites, date.today()) if is_admin else pd.DataFrame()
+                    prepare_fuel_projection_report(filtered_sites, date.today())
+                    if is_admin else pd.DataFrame()
                 )
     
                 output_supply = io.BytesIO()
@@ -2733,6 +2869,9 @@ with current_dashboard_tab:
                     if not cpd_by_supply_df.empty:
                         cpd_by_supply_df.to_excel(writer, index=False, sheet_name="CPD by Supply")
                     if is_admin:
+                        cpd_history_report_df.to_excel(
+                            writer, index=False, sheet_name="CPD History"
+                        )
                         cpd_supply_history_df.to_excel(
                             writer, index=False, sheet_name="CPD Supply History"
                         )
@@ -2757,8 +2896,8 @@ with current_dashboard_tab:
                         ])
                         report_info_values.extend([
                             "All recorded supplies across all cycles", date.today().isoformat(),
-                            "max(last recorded fuel level - CPD used * days since last supply, 0); "
-                            "days left = projected fuel level / CPD used",
+                            "max(last recorded fuel level - CPD * days since last supply, 0); "
+                            "days left = projected fuel level / CPD",
                         ])
                     pd.DataFrame({
                         "Item": report_info_items,
@@ -3010,9 +3149,10 @@ with total_dashboard_tab:
             )
             if is_admin:
                 st.caption(
-                    "Admin downloads also include 'CPD Supply History' with every supply's calculated CPD, "
-                    "approved CPD, variance, status and validation state. 'Fuel Projection' recalculates "
-                    "each selected site's fuel level and days left for the download date."
+                    "Admin downloads also include 'CPD History' with one row per site and a column "
+                    "for each calculated supply CPD. 'CPD Supply History' retains every supply's "
+                    "calculated CPD, approved CPD, variance, status and validation state. 'Fuel Projection' "
+                    "uses the requested site-level layout and recalculates fuel and days left for the download date."
                 )
             else:
                 st.caption(
@@ -3020,8 +3160,11 @@ with total_dashboard_tab:
                 )
 
             export_supply_df = prepare_all_cycle_supply_export(total_filtered, is_admin)
+            export_total_cpd_history_df = (
+                prepare_cpd_history_report(total_filtered) if is_admin else pd.DataFrame()
+            )
             export_total_fuel_projection_df = (
-                prepare_fuel_projection(total_projection_sites, date.today())
+                prepare_fuel_projection_report(total_projection_sites, date.today())
                 if is_admin else pd.DataFrame()
             )
             output_total = io.BytesIO()
@@ -3032,6 +3175,9 @@ with total_dashboard_tab:
                 if not site_totals.empty:
                     site_totals.to_excel(writer, index=False, sheet_name="Site Totals (All Cycles)")
                 if is_admin:
+                    export_total_cpd_history_df.to_excel(
+                        writer, index=False, sheet_name="CPD History"
+                    )
                     prepare_cpd_supply_history(total_filtered).to_excel(
                         writer, index=False, sheet_name="CPD Supply History"
                     )
@@ -3069,8 +3215,8 @@ with total_dashboard_tab:
                     total_report_info_items.extend(["Projection date", "Fuel projection method"])
                     total_report_info_values.extend([
                         date.today().isoformat(),
-                        "max(last recorded fuel level - CPD used * days since last supply, 0); "
-                        "days left = projected fuel level / CPD used",
+                        "max(last recorded fuel level - CPD * days since last supply, 0); "
+                        "days left = projected fuel level / CPD",
                     ])
                 pd.DataFrame({
                     "Item": total_report_info_items,
