@@ -40,7 +40,7 @@ VARIANCE_LABELS = {
 }
 
 COOKIE_TTL_SECONDS = 30 * 24 * 60 * 60
-APP_VERSION = "2026-11-30 simplified Admin supply and CPD reports"
+APP_VERSION = "2026-11-30 simplified reports and cloud login fix"
 LITRES_PER_MT = 1960  # 1 Metric Ton of fuel = 1,960 litres
 CPD_QUEUE_PENDING = "Pending"
 CPD_QUEUE_CHECKED = "Checked"
@@ -286,22 +286,36 @@ def collection_df(collection_name):
 
 
 # ---------- 2. SECURITY & LOGIN ----------
-controller = CookieController()
+try:
+    controller = CookieController()
+except Exception:
+    controller = None
+
+
+def cookie_get(key):
+    if controller is None:
+        return None
+    try:
+        cookies = controller.getAll()
+    except Exception:
+        return None
+    return cookies.get(key) if isinstance(cookies, dict) else None
 
 
 def cookie_set(key, value):
-    # streamlit_cookies_controller expects a datetime and calls
-    # expires.isoformat(), so an integer TTL raises AttributeError.
+    if controller is None:
+        return
     try:
         expires = datetime.now(timezone.utc) + timedelta(seconds=COOKIE_TTL_SECONDS)
         controller.set(key, value, expires=expires)
     except Exception:
-        # The cookie only saves the login across page reloads; the current
-        # session already holds the login in st.session_state.
+        # Login still works for the current session if browser cookies fail.
         pass
 
 
 def cookie_delete(key):
+    if controller is None:
+        return
     for name in ("delete", "remove", "expire"):
         fn = getattr(controller, name, None)
         if callable(fn):
@@ -376,10 +390,10 @@ def verify_admin_password(password):
     return True
 
 
-if "logged_in" not in st.session_state and controller.get("logged_in") == "true":
+if "logged_in" not in st.session_state and cookie_get("logged_in") == "true":
     # A cookie is client-editable, so it restores Team only. Admin always
     # requires the password.
-    if (controller.get("role") or "Team") == "Admin":
+    if (cookie_get("role") or "Team") == "Admin":
         cookie_delete("logged_in")
         cookie_delete("role")
     else:
