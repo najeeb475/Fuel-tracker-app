@@ -40,7 +40,7 @@ VARIANCE_LABELS = {
 }
 
 COOKIE_TTL_SECONDS = 30 * 24 * 60 * 60
-APP_VERSION = "2026-11-29 wide CPD history and detailed fuel projection reports"
+APP_VERSION = "2026-11-30 simplified Admin supply and CPD reports"
 LITRES_PER_MT = 1960  # 1 Metric Ton of fuel = 1,960 litres
 CPD_QUEUE_PENDING = "Pending"
 CPD_QUEUE_CHECKED = "Checked"
@@ -1564,8 +1564,9 @@ def prepare_cpd_supply_history(df):
 
 def prepare_cpd_history_report(df):
     identity_columns = ["Site ID", "Region", "Cluster", "Zones"]
+    summary_columns = ["Latest CPD", "Approved CPD", "CPD Variance", "CPD Validation Queue"]
     if df.empty:
-        return pd.DataFrame(columns=identity_columns + ["Latest CPD"])
+        return pd.DataFrame(columns=identity_columns + summary_columns)
 
     out = df.copy()
     out["Supply Date"] = pd.to_datetime(out["Supply Date"], errors="coerce")
@@ -1633,8 +1634,38 @@ def prepare_cpd_history_report(df):
         .set_index("Site ID")["Estimated CPD"]
     )
     report["Latest CPD"] = latest_cpd
+    out["_approved_cpd"] = pd.to_numeric(
+        get_col(out, "Approved CPD (Effective)"), errors="coerce"
+    )
+    if "Approved CPD" in out.columns:
+        out["_approved_cpd"] = out["_approved_cpd"].fillna(
+            pd.to_numeric(out["Approved CPD"], errors="coerce")
+        )
+    approved_cpd = (
+        out[out["_approved_cpd"] > 0]
+        .sort_values(["Site ID", "Supply Date"], kind="stable")
+        .groupby("Site ID", sort=False)
+        .tail(1)
+        .set_index("Site ID")["_approved_cpd"]
+    )
+    report["Approved CPD"] = approved_cpd
+    report["CPD Variance"] = (report["Approved CPD"] - report["Latest CPD"]).round(10)
+    status_values = (
+        out["CPD Review Status"]
+        if "CPD Review Status" in out.columns
+        else pd.Series("", index=out.index, dtype=object)
+    )
+    status_values = status_values.fillna("").astype(str).str.strip()
+    pending_sites = set(out.loc[status_values.eq(CPD_QUEUE_PENDING), "Site ID"])
+    checked_sites = set(out.loc[status_values.eq(CPD_QUEUE_CHECKED), "Site ID"])
+    report["CPD Validation Queue"] = [
+        CPD_QUEUE_PENDING if site in pending_sites
+        else CPD_QUEUE_CHECKED if site in checked_sites
+        else ""
+        for site in report.index
+    ]
     return (
-        report.reindex(columns=identity_columns[1:] + column_order + ["Latest CPD"])
+        report.reindex(columns=identity_columns[1:] + column_order + summary_columns)
         .sort_index()
         .rename_axis("Site ID")
         .reset_index()
@@ -1825,10 +1856,10 @@ def build_site_supply_totals(df):
 
 def prepare_all_cycle_supply_export(df, is_admin):
     source = add_supply_total_columns(df)
-    if is_admin and {"doc_id", "CPD Review Status"} <= set(source.columns):
-        source["CPD Validation Queue"] = source["CPD Review Status"].fillna("")
-    site_totals = build_site_supply_totals(source)
-    drop_cols = ["_status_key", "__cycle_sort__", "doc_id"]
+    drop_cols = [
+        "_status_key", "__cycle_sort__", "doc_id", "CPD Variance", "Variance Status",
+        "CPD Validation Queue", "CPD Review Status",
+    ]
     if not is_admin:
         # Team downloads must not expose the Admin-only CPD audit fields.
         drop_cols.extend(column for column in source.columns if "cpd" in column.lower())
@@ -1842,13 +1873,15 @@ def prepare_all_cycle_supply_export(df, is_admin):
         "Approved CPD (Effective)": "Approved CPD Used",
         "CPD Reason": "CPD Not Calculated Because",
     })
-    if not site_totals.empty and "Site ID" in out.columns:
-        total_l = out["Site ID"].map(site_totals.set_index("Site ID")["Total Supplied (L)"])
-        out["All-Cycle Site Total (L)"] = total_l.round(2)
-        out["All-Cycle Site Total (MT)"] = (total_l / LITRES_PER_MT).round(2)
+    if {"Site ID", "Total QTY Supplied"} <= set(out.columns):
+        cycle_cols = [c for c in ["Site ID", "Supply Cycle"] if c in out.columns]
+        site_total_l = out.groupby(cycle_cols, dropna=False)["Total QTY Supplied"].transform("sum")
+        out["Site Total Supplied (L)"] = site_total_l.round(2)
+        out["Site Total Supplied (MT)"] = (site_total_l / LITRES_PER_MT).round(2)
         columns = list(out.columns)
-        insert_at = columns.index("Site ID") + 1
-        for offset, column in enumerate(("All-Cycle Site Total (L)", "All-Cycle Site Total (MT)")):
+        anchor = "Supply Cycle" if "Supply Cycle" in columns else "Site ID"
+        insert_at = columns.index(anchor) + 1
+        for offset, column in enumerate(("Site Total Supplied (L)", "Site Total Supplied (MT)")):
             columns.remove(column)
             columns.insert(insert_at + offset, column)
         out = out[columns]
@@ -2658,20 +2691,20 @@ with current_dashboard_tab:
                     st.caption(
                         f"The supply sheets contain only {selected_cycle}. 'Site Supplies' has one row per "
                         "supply with that cycle's site total in litres and MT. 'CPD Calculated (This Supply)' "
-                        "uses the previous reading even when it belongs to an earlier cycle. 'CPD Validation "
-                        "Queue' lists the cycle's CPD changes with Pending/Checked status, 'CPD by Supply' "
-                        "includes the queue status for each site. 'CPD History' has one row per site "
-                        "with a column for each calculated supply CPD and the latest positive CPD. "
-                        "'CPD Supply History' keeps every recorded supply from all cycles with its CPD, "
-                        "approved target, variance and status. 'Fuel Projection' uses the requested "
-                        "site-level layout and recalculates fuel and days left for the download date."
+                        "uses the previous reading even when it belongs to an earlier cycle. 'CPD History' "
+                        "has one row per site with each calculated supply CPD, latest CPD, approved CPD, "
+                        "variance and validation status. 'Fuel Projection' recalculates fuel and days left "
+                        "for the download date."
                     )
                 else:
                     st.caption(
                         f"The download contains only {selected_cycle}. 'Site Supplies' has one row per supply "
                         "and 'Site Totals' summarizes each site. Admin-only CPD and consumption fields are excluded."
                     )
-                drop_cols = ["_status_key", "__cycle_sort__", "doc_id"]
+                drop_cols = [
+                    "_status_key", "__cycle_sort__", "doc_id", "CPD Variance", "Variance Status",
+                    "CPD Validation Queue", "CPD Review Status",
+                ]
                 if not is_admin:
                     drop_cols.extend(
                         column for column in filtered_math_df.columns if "cpd" in column.lower()
@@ -2679,15 +2712,6 @@ with current_dashboard_tab:
                 export_supply_df = fmt_date_cols(
                     filtered_math_df, ["Supply Date", "Prev_Supply_Date"]
                 ).drop(columns=drop_cols, errors="ignore").copy()
-                if is_admin and "doc_id" in filtered_math_df.columns:
-                    queue_status_by_doc = (
-                        filtered_math_df.set_index("doc_id")["CPD Review Status"]
-                        if "CPD Review Status" in filtered_math_df.columns
-                        else pd.Series(dtype=object)
-                    )
-                    export_supply_df["CPD Validation Queue"] = (
-                        filtered_math_df["doc_id"].map(queue_status_by_doc).fillna("")
-                    )
                 export_supply_df = export_supply_df.rename(columns={
                     "Estimated CPD": "CPD Calculated (This Supply)",
                     "Prev_Supply_Date": "Previous Supply Date",
@@ -2711,8 +2735,8 @@ with current_dashboard_tab:
                     export_supply_df = export_supply_df[export_cols]
     
                     cpd_cols = [c for c in ("CPD Calculated (This Supply)", "Approved CPD Used",
-                                            "CPD Variance", "Variance Status", "CPD Not Calculated Because",
-                                            "Previous Supply Date", "Days Since Previous Supply")
+                                            "CPD Not Calculated Because", "Previous Supply Date",
+                                            "Days Since Previous Supply")
                                 if c in export_supply_df.columns]
                     if cpd_cols:
                         rest = [c for c in export_supply_df.columns if c not in cpd_cols]
@@ -2734,8 +2758,6 @@ with current_dashboard_tab:
                         site_agg[cname] = (cname, "last")
                 for src, label in [("Estimated CPD", "CPD Calculated (Latest in Cycle)"),
                                    ("Approved CPD (Effective)", "Approved CPD Used"),
-                                   ("CPD Variance", "CPD Variance"),
-                                   ("Variance Status", "Variance Status"),
                                    ("CPD Reason", "CPD Not Calculated Because")]:
                     if src in filtered_math_df.columns:
                         site_agg[label] = (src, "last")
@@ -2763,97 +2785,13 @@ with current_dashboard_tab:
                     c for c in ["Region", "Cluster", "Zones", "Type of supply"] if c in site_totals_df.columns
                 ] + ["Supply Records", "First Supply", "Last Supply",
                      "Total Supplied (L)", "Total Supplied (MT)",
-                     "CPD Calculated (Latest in Cycle)", "Approved CPD Used", "CPD Variance",
-                     "Variance Status", "CPD Not Calculated Because"]
+                     "CPD Calculated (Latest in Cycle)", "Approved CPD Used",
+                     "CPD Not Calculated Because"]
                 site_total_order = [c for c in site_total_order if c in site_totals_df.columns]
                 site_totals_df = fmt_date_cols(
                     site_totals_df[site_total_order], ["First Supply", "Last Supply"]
                 )
     
-                # One column per supply, numbered inside its cycle (CPD Oct 1,
-                # CPD Oct 2, ... CPD Nov 1). Numbering is built on all loaded
-                # supplies so the label still means the same delivery after the
-                # date filter narrows the report.
-                cpd_by_supply_df = pd.DataFrame()
-                if is_admin and not filtered_math_df.empty and "Estimated CPD" in filtered_math_df.columns:
-                    all_supplies = dashboard_math_df[["Site ID", "Supply Cycle", "Supply Date"]].copy()
-                    all_supplies["__cycle_start__"] = pd.to_datetime(
-                        all_supplies["Supply Cycle"], format="%b %Y", errors="coerce"
-                    )
-                    all_supplies = all_supplies.sort_values(["Site ID", "Supply Date"])
-                    all_supplies["__seq__"] = (
-                        all_supplies.groupby(["Site ID", "Supply Cycle"], dropna=False).cumcount() + 1
-                    )
-                    month_abbr = (
-                        all_supplies["Supply Cycle"].fillna("").astype(str)
-                        .str.extract(r"^([A-Za-z]{3})", expand=False).fillna("")
-                    )
-                    all_supplies["__col__"] = np.where(
-                        month_abbr != "",
-                        "CPD " + month_abbr + " " + all_supplies["__seq__"].astype(str),
-                        "CPD " + all_supplies["__seq__"].astype(str),
-                    )
-                    hist = filtered_math_df.join(
-                        all_supplies[["__cycle_start__", "__seq__", "__col__"]]
-                    ).sort_values(["Site ID", "Supply Date"])
-    
-                    col_order = (
-                        hist[["__col__", "__cycle_start__", "__seq__"]]
-                        .drop_duplicates("__col__")
-                        .assign(__no_cycle__=lambda x: x["__cycle_start__"].isna())
-                        .sort_values(["__no_cycle__", "__cycle_start__", "__seq__"])["__col__"]
-                        .tolist()
-                    )
-                    pivot = hist.pivot_table(
-                        index="Site ID", columns="__col__", values="Estimated CPD", aggfunc="first"
-                    )
-                    pivot = pivot.reindex(columns=[c for c in col_order if c in pivot.columns]).round(1)
-    
-                    meta_cols = [c for c in ("Region", "Cluster", "Zones") if c in hist.columns]
-                    meta = hist.groupby("Site ID").agg(**{c: (c, "last") for c in meta_cols})
-                    cpd_by_supply_df = meta.join(pivot).reset_index()
-                    cpd_by_supply_df["Latest CPD"] = (
-                        cpd_by_supply_df["Site ID"]
-                        .map(hist.groupby("Site ID")["Estimated CPD"].last()).round(1)
-                    )
-                    cpd_by_supply_df["Approved CPD"] = (
-                        cpd_by_supply_df["Site ID"]
-                        .map(hist.groupby("Site ID")["Approved CPD (Effective)"].last()).round(1)
-                    )
-                    if not filtered_sites.empty and {"Site ID", "Variance Status"} <= set(filtered_sites.columns):
-                        status_by_site = (
-                            filtered_sites.drop_duplicates("Site ID")
-                            .set_index("Site ID")["Variance Status"]
-                        )
-                        cpd_by_supply_df["Variance Status"] = (
-                            cpd_by_supply_df["Site ID"].map(status_by_site)
-                        )
-                    if "CPD Review Status" in hist.columns:
-                        cpd_by_supply_df["CPD Validation Queue"] = (
-                            cpd_by_supply_df["Site ID"]
-                            .map(hist.sort_values("Supply Date").groupby("Site ID")["CPD Review Status"].last())
-                            .fillna("")
-                        )
-                    cpd_by_supply_df = cpd_by_supply_df.sort_values("Site ID").reset_index(drop=True)
-    
-                export_queue_df = pd.DataFrame()
-                if is_admin:
-                    export_queue_df = build_cpd_validation_queue(
-                        df_math, cycle_label=selected_cycle, include_checked=True
-                    )
-                    export_queue_df = fmt_date_cols(
-                        export_queue_df.rename(columns={"doc_id": "Supply Record ID"}).drop(columns=["doc_id"], errors="ignore"),
-                        ["Queue Date", "Updated At", "Supply Date"],
-                    )
-                    if export_queue_df.empty:
-                        export_queue_df = pd.DataFrame(columns=[
-                            "CPD Validation Queue", "Queue Date", "Updated At", "Site ID", "Supply Cycle",
-                            "Supply Date", "Previous CPD", "Updated CPD", "CPD Change", "Update Source",
-                            "Updated By", "Review Status", "Validation Note", "Supply Record ID",
-                        ])
-                cpd_supply_history_df = (
-                    prepare_cpd_supply_history(df_math) if is_admin else pd.DataFrame()
-                )
                 cpd_history_report_df = (
                     prepare_cpd_history_report(df_math) if is_admin else pd.DataFrame()
                 )
@@ -2866,17 +2804,9 @@ with current_dashboard_tab:
                 with pd.ExcelWriter(output_supply, engine="openpyxl") as writer:
                     export_supply_df.to_excel(writer, index=False, sheet_name="Site Supplies")
                     site_totals_df.to_excel(writer, index=False, sheet_name="Site Totals")
-                    if not cpd_by_supply_df.empty:
-                        cpd_by_supply_df.to_excel(writer, index=False, sheet_name="CPD by Supply")
                     if is_admin:
                         cpd_history_report_df.to_excel(
                             writer, index=False, sheet_name="CPD History"
-                        )
-                        cpd_supply_history_df.to_excel(
-                            writer, index=False, sheet_name="CPD Supply History"
-                        )
-                        export_queue_df.to_excel(
-                            writer, index=False, sheet_name="CPD Validation Queue"
                         )
                         export_fuel_projection_df.to_excel(
                             writer, index=False, sheet_name="Fuel Projection"
@@ -2904,9 +2834,13 @@ with current_dashboard_tab:
                         "Value": report_info_values,
                     }).to_excel(writer, index=False, sheet_name="Report Info")
                     if is_admin and not filtered_sites.empty:
-                        fmt_date_cols(filtered_sites.drop(columns=["Supply Cohort Key"], errors="ignore"),
-                                      ["Last Supply Date"]).to_excel(
-                            writer, index=False, sheet_name="Consumption Status")
+                        fmt_date_cols(
+                            filtered_sites.drop(
+                                columns=["Supply Cohort Key", "CPD Variance", "Variance Status"],
+                                errors="ignore",
+                            ),
+                            ["Last Supply Date"],
+                        ).to_excel(writer, index=False, sheet_name="Consumption Status")
     
                 st.download_button(
                     label="📥 Download Site Supply Data (.xlsx)",
@@ -3149,10 +3083,10 @@ with total_dashboard_tab:
             )
             if is_admin:
                 st.caption(
-                    "Admin downloads also include 'CPD History' with one row per site and a column "
-                    "for each calculated supply CPD. 'CPD Supply History' retains every supply's "
-                    "calculated CPD, approved CPD, variance, status and validation state. 'Fuel Projection' "
-                    "uses the requested site-level layout and recalculates fuel and days left for the download date."
+                    "Admin downloads also include 'CPD History' with one row per site, each calculated "
+                    "supply CPD, approved CPD, latest-CPD variance and validation status. 'Site Supplies' "
+                    "shows each site's total for the row's supply cycle, not its all-cycle total. "
+                    "'Fuel Projection' recalculates fuel and days left for the download date."
                 )
             else:
                 st.caption(
@@ -3177,27 +3111,6 @@ with total_dashboard_tab:
                 if is_admin:
                     export_total_cpd_history_df.to_excel(
                         writer, index=False, sheet_name="CPD History"
-                    )
-                    prepare_cpd_supply_history(total_filtered).to_excel(
-                        writer, index=False, sheet_name="CPD Supply History"
-                    )
-                    export_queue_df = build_cpd_validation_queue(
-                        total_filtered, include_checked=True
-                    )
-                    export_queue_df = fmt_date_cols(
-                        export_queue_df.rename(columns={"doc_id": "Supply Record ID"}).drop(
-                            columns=["doc_id"], errors="ignore"
-                        ),
-                        ["Queue Date", "Updated At", "Supply Date"],
-                    )
-                    if export_queue_df.empty:
-                        export_queue_df = pd.DataFrame(columns=[
-                            "CPD Validation Queue", "Queue Date", "Updated At", "Site ID", "Supply Cycle",
-                            "Supply Date", "Previous CPD", "Updated CPD", "CPD Change", "Update Source",
-                            "Updated By", "Review Status", "Validation Note", "Supply Record ID",
-                        ])
-                    export_queue_df.to_excel(
-                        writer, index=False, sheet_name="CPD Validation Queue"
                     )
                     export_total_fuel_projection_df.to_excel(
                         writer, index=False, sheet_name="Fuel Projection"
