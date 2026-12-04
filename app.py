@@ -554,6 +554,8 @@ db = init_firebase()
 
 
 
+@st.cache_data(ttl=600, show_spinner=False)
+
 def collection_df(collection_name):
 
     rows = []
@@ -567,6 +569,28 @@ def collection_df(collection_name):
         rows.append(row)
 
     return pd.DataFrame(rows)
+
+
+
+
+
+def _load_error_message(label, error):
+
+    text = str(error)
+
+    if "429" in text or "quota" in text.lower():
+
+        return (
+
+            f"{label} load issue: Firestore read quota exceeded (429). Your data is safe — the "
+
+            "Firebase project has used its free daily read quota. It resets at midnight US Pacific. "
+
+            "Reads are now cached for 10 minutes to stop this recurring."
+
+        )
+
+    return f"{label} load issue: {error}"
 
 
 
@@ -1130,7 +1154,7 @@ if db:
 
     except Exception as e:
 
-        st.warning(f"Supplies load issue: {e}")
+        st.warning(_load_error_message("Supplies", e))
 
     try:
 
@@ -1138,7 +1162,7 @@ if db:
 
     except Exception as e:
 
-        st.warning(f"Waybills load issue: {e}")
+        st.warning(_load_error_message("Waybills", e))
 
     if st.session_state.role == "Admin":
 
@@ -1436,6 +1460,8 @@ if input_method == "Manual Entry":
 
                         st.success("✅ Saved successfully!")
 
+                    st.cache_data.clear()
+
                     st.rerun()
 
     else:
@@ -1551,6 +1577,8 @@ elif input_method == "Update Site CPD":
                     else:
 
                         st.sidebar.info("That CPD is already set for the selected record(s).")
+
+                    st.cache_data.clear()
 
                     st.rerun()
 
@@ -1778,6 +1806,8 @@ elif input_method == "Upload Approved CPDs":
 
                         )
 
+                    st.cache_data.clear()
+
                     st.rerun()
 
                 except Exception as e:
@@ -1908,6 +1938,8 @@ elif input_method == "Edit Single Record":
 
                 st.sidebar.success("✅ Record updated!")
 
+                st.cache_data.clear()
+
                 st.rerun()
 
             elif delete_record:
@@ -1915,6 +1947,8 @@ elif input_method == "Edit Single Record":
                 db.collection("supplies").document(doc_id).delete()
 
                 st.sidebar.success("🗑️ Record deleted!")
+
+                st.cache_data.clear()
 
                 st.rerun()
 
@@ -2025,6 +2059,8 @@ elif input_method == "Bulk Edit (Spreadsheet)":
                     batch.commit()
 
                     st.success(f"✅ Successfully updated {count} records in the database!")
+
+                    st.cache_data.clear()
 
                     st.rerun()
 
@@ -2468,6 +2504,8 @@ elif input_method == "Upload Excel File":
 
                     del st.session_state["file_to_upload"]
 
+                    st.cache_data.clear()
+
                     st.rerun()
 
                 except Exception as e:
@@ -2587,6 +2625,8 @@ if st.session_state.role == "Admin":
                         })
 
                         st.sidebar.success("✅ Waybill saved successfully!")
+
+                        st.cache_data.clear()
 
                         st.rerun()
 
@@ -2713,6 +2753,8 @@ if st.session_state.role == "Admin":
             st.success(f"All databases cleared! ({total} documents deleted)")
 
             st.session_state.confirm_clear = False
+
+            st.cache_data.clear()
 
             st.rerun()
 
@@ -4151,6 +4193,8 @@ def render_cpd_validation_queue():
                         batch.commit()
 
                         st.success("✅ CPD update marked as checked.")
+
+                    st.cache_data.clear()
 
                     st.rerun()
 
@@ -6397,4 +6441,3 @@ with validation_tab:
     else:
 
         st.info("CPD validation and approval are available to Admin users.")
-
