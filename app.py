@@ -40,7 +40,7 @@ VARIANCE_LABELS = {
 }
 
 COOKIE_TTL_SECONDS = 30 * 24 * 60 * 60
-APP_VERSION = "2026-12-08 latest-cycle CPD average/approved with side-by-side history"
+APP_VERSION = "2026-12-08 two-cycle CPD metrics without supply counts"
 LITRES_PER_MT = 1960  # 1 Metric Ton of fuel = 1,960 litres
 CPD_QUEUE_PENDING = "Pending"
 CPD_QUEUE_CHECKED = "Checked"
@@ -1611,16 +1611,16 @@ def prepare_cpd_supply_history(df):
 def prepare_cpd_history_report(df):
     """One row per site, with each supply cycle as its own side-by-side block.
 
-    Every block keeps its calculated supply CPDs and per-cycle variance, but
-    the average CPD and approved CPD are reported only for the latest cycle,
-    so the export always evaluates the cycle that is currently being supplied.
-    Values never cross blocks, so Oct, Nov and Dec are never averaged together.
+    Every block keeps its calculated supply CPDs and validation status. The
+    average and approved CPD are reported for the latest cycle, and the latest
+    CPD and variance for the latest two cycles only, so the export stays
+    focused on the cycles currently being evaluated. Values never cross
+    blocks, so Oct, Nov and Dec are never averaged together.
     """
     identity_columns = ["Site ID", "Region", "Cluster", "Zones"]
     cycle_summary_labels = [
-        "Supplies", "Avg CPD", "Latest CPD", "Approved CPD",
-        "CPD Variance", "Variance vs Approved %", "High Variance Flag",
-        "CPD Validation Queue",
+        "Avg CPD", "Latest CPD", "Approved CPD", "CPD Variance",
+        "Variance vs Approved %", "High Variance Flag", "CPD Validation Queue",
     ]
 
     def block_headings(cycle_label):
@@ -1707,7 +1707,6 @@ def prepare_cpd_history_report(df):
     )
 
     rollup = pd.DataFrame({
-        "Supplies": out.groupby(group_keys)["Supply Date"].count(),
         "Avg CPD": positive.groupby(group_keys)["Estimated CPD"].mean(),
         "Latest CPD": latest_cpd,
         "Approved CPD": approved_cpd,
@@ -1771,6 +1770,7 @@ def prepare_cpd_history_report(df):
     )
 
     latest_cycle = cycle_order[-1] if cycle_order else None
+    second_latest_cycle = cycle_order[-2] if len(cycle_order) > 1 else None
     blocks = []
     for cycle in cycle_order:
         pieces = []
@@ -1779,9 +1779,13 @@ def prepare_cpd_history_report(df):
             pieces.append(wide[supply_columns])
         cycle_rollup = rollup.xs(cycle, level="Supply Cycle", drop_level=True)
         if cycle != latest_cycle:
-            # Older cycles keep their calculated supply CPDs; average and
-            # approved CPD follow the latest cycle only, so they stay current.
-            cycle_rollup = cycle_rollup.drop(columns=["Avg CPD", "Approved CPD"])
+            # Average and approved CPD belong to the latest cycle; latest CPD
+            # and variance follow the latest two cycles, so the file stays
+            # focused on the cycles currently being evaluated.
+            drop_columns = ["Avg CPD", "Approved CPD"]
+            if cycle != second_latest_cycle:
+                drop_columns += ["Latest CPD", "CPD Variance", "Variance vs Approved %"]
+            cycle_rollup = cycle_rollup.drop(columns=drop_columns)
         cycle_rollup = cycle_rollup.rename(
             columns={label: f"{label} ({cycle})" for label in cycle_rollup.columns}
         )
@@ -3214,10 +3218,10 @@ with total_dashboard_tab:
             if is_admin:
                 st.caption(
                     "Admin downloads also include 'CPD History' with one row per site and a side-by-side "
-                    "column block per supply cycle: each block holds that cycle's calculated supply CPDs "
-                    "and variance (flagged above 10 L/day); the average CPD and approved CPD are kept "
-                    "only in the latest cycle's block and follow new cycles automatically. Cycles are "
-                    "never averaged together. "
+                    "column block per supply cycle: each block holds that cycle's calculated supply CPDs; "
+                    "the average and approved CPD are kept in the latest cycle's block, and the latest "
+                    "CPD and variance (flagged above 10 L/day) in the latest two cycles' blocks. These "
+                    "follow new cycles automatically. Cycles are never averaged together. "
                     "'Site Supplies' shows each site's total for the row's supply cycle, not its "
                     "all-cycle total. 'Fuel Projection' recalculates fuel and days left for the "
                     "download date."
