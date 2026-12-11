@@ -40,7 +40,7 @@ VARIANCE_LABELS = {
 }
 
 COOKIE_TTL_SECONDS = 30 * 24 * 60 * 60
-APP_VERSION = "2026-12-08 two-cycle CPD metrics without supply counts"
+APP_VERSION = "2026-12-08 early resupply under 7 days check"
 LITRES_PER_MT = 1960  # 1 Metric Ton of fuel = 1,960 litres
 CPD_QUEUE_PENDING = "Pending"
 CPD_QUEUE_CHECKED = "Checked"
@@ -2017,6 +2017,39 @@ def prepare_all_cycle_supply_export(df, is_admin):
     return out
 
 
+def prepare_early_resupply_report(df, is_admin):
+    """Supplies delivered less than 7 days after the site's previous supply.
+
+    The gap is the saved previous-supply difference, so a resupply that
+    crosses a cycle boundary is still caught. The sheet keeps the full
+    supply details for each flagged delivery.
+    """
+    lead_columns = [
+        "Site ID", "Region", "Cluster", "Zones", "Supply Cycle", "Supply Date",
+        "Previous Supply Date", "Days Since Previous Supply", "Resupply Warning",
+        "Type of supply",
+    ]
+    if df.empty:
+        return pd.DataFrame(columns=[c for c in lead_columns if c != "Resupply Warning"])
+
+    detail = prepare_all_cycle_supply_export(df, is_admin)
+    days = pd.to_numeric(get_col(df, "Days_Diff"), errors="coerce")
+    previous = pd.to_datetime(get_col(df, "Prev_Supply_Date"), errors="coerce")
+    early = previous.notna() & days.notna() & days.lt(7)
+
+    columns = [
+        c for c in lead_columns if c == "Resupply Warning" or c in detail.columns
+    ] + [c for c in detail.columns if c not in lead_columns]
+    flagged = detail.loc[early.reindex(detail.index, fill_value=False)].copy()
+    if flagged.empty:
+        return pd.DataFrame(columns=columns)
+
+    flagged["Resupply Warning"] = "⚠️ Less than 7 days since previous supply"
+    flagged = flagged[columns]
+    sort_columns = [c for c in ("Site ID", "Supply Date") if c in flagged.columns]
+    return flagged.sort_values(sort_columns, kind="stable").reset_index(drop=True)
+
+
 def cohort_comparison(sites_df, recent_days):
     if sites_df.empty:
         return pd.DataFrame()
@@ -2827,12 +2860,16 @@ with current_dashboard_tab:
                         "has one row per site with this cycle as its own column block: the cycle's "
                         "calculated supply CPDs, average, latest CPD, approved CPD, variance (flagged "
                         "above 10 L/day) and validation status. "
+                        "'Early Resupply (<7 Days)' lists any supply delivered less than 7 days after "
+                        "the site's previous supply, with full supply details. "
                         "'Fuel Projection' recalculates fuel and days left for the download date."
                     )
                 else:
                     st.caption(
                         f"The download contains only {selected_cycle}. 'Site Supplies' has one row per supply "
-                        "and 'Site Totals' summarizes each site. Admin-only CPD and consumption fields are excluded."
+                        "and 'Site Totals' summarizes each site. Admin-only CPD and consumption fields are "
+                        "excluded. 'Early Resupply (<7 Days)' flags supplies delivered less than 7 days after "
+                        "the site's previous supply."
                     )
                 drop_cols = [
                     "_status_key", "__cycle_sort__", "doc_id", "CPD Variance", "Variance Status",
@@ -2932,11 +2969,15 @@ with current_dashboard_tab:
                     prepare_fuel_projection_report(filtered_sites, date.today())
                     if is_admin else pd.DataFrame()
                 )
+                early_resupply_df = prepare_early_resupply_report(filtered_math_df, is_admin)
     
                 output_supply = io.BytesIO()
                 with pd.ExcelWriter(output_supply, engine="openpyxl") as writer:
                     export_supply_df.to_excel(writer, index=False, sheet_name="Site Supplies")
                     site_totals_df.to_excel(writer, index=False, sheet_name="Site Totals")
+                    early_resupply_df.to_excel(
+                        writer, index=False, sheet_name="Early Resupply (<7 Days)"
+                    )
                     if is_admin:
                         cpd_history_report_df.to_excel(
                             writer, index=False, sheet_name="CPD History"
@@ -2946,12 +2987,14 @@ with current_dashboard_tab:
                         )
                     report_info_items = [
                         "App version", "Report generated", "Date range", "Supply cycle",
-                        "Litres per MT", "Supply cycle basis",
+                        "Litres per MT", "Supply cycle basis", "Early resupply rule",
                     ]
                     report_info_values = [
                         APP_VERSION, datetime.now().strftime("%Y-%m-%d %H:%M"),
                         f"{start_date} to {end_date}", selected_cycle, LITRES_PER_MT,
                         "Month in 'Type of supply' (e.g. Oct 3rd Supply)",
+                        "Supplies less than 7 days after the site's previous supply are "
+                        "listed in 'Early Resupply (<7 Days)'",
                     ]
                     if is_admin:
                         report_info_items.extend([
@@ -3223,12 +3266,15 @@ with total_dashboard_tab:
                     "CPD and variance (flagged above 10 L/day) in the latest two cycles' blocks. These "
                     "follow new cycles automatically. Cycles are never averaged together. "
                     "'Site Supplies' shows each site's total for the row's supply cycle, not its "
-                    "all-cycle total. 'Fuel Projection' recalculates fuel and days left for the "
-                    "download date."
+                    "all-cycle total. 'Early Resupply (<7 Days)' lists any supply delivered less "
+                    "than 7 days after the site's previous supply, with full supply details. "
+                    "'Fuel Projection' recalculates fuel and days left for the download date."
                 )
             else:
                 st.caption(
-                    "Team downloads exclude Admin-only CPD, consumption, projection and variance fields."
+                    "Team downloads exclude Admin-only CPD, consumption, projection and variance "
+                    "fields. 'Early Resupply (<7 Days)' still flags supplies delivered less than "
+                    "7 days after the site's previous supply."
                 )
 
             export_supply_df = prepare_all_cycle_supply_export(total_filtered, is_admin)
@@ -3239,6 +3285,7 @@ with total_dashboard_tab:
                 prepare_fuel_projection_report(total_projection_sites, date.today())
                 if is_admin else pd.DataFrame()
             )
+            export_early_resupply_df = prepare_early_resupply_report(total_filtered, is_admin)
             output_total = io.BytesIO()
             with pd.ExcelWriter(output_total, engine="openpyxl") as writer:
                 export_supply_df.to_excel(writer, index=False, sheet_name="Site Supplies")
@@ -3246,6 +3293,9 @@ with total_dashboard_tab:
                     cycle_summary.to_excel(writer, index=False, sheet_name="Cycle Totals")
                 if not site_totals.empty:
                     site_totals.to_excel(writer, index=False, sheet_name="Site Totals (All Cycles)")
+                export_early_resupply_df.to_excel(
+                    writer, index=False, sheet_name="Early Resupply (<7 Days)"
+                )
                 if is_admin:
                     export_total_cpd_history_df.to_excel(
                         writer, index=False, sheet_name="CPD History"
@@ -3255,12 +3305,14 @@ with total_dashboard_tab:
                     )
                 total_report_info_items = [
                     "App version", "Report generated", "Date range", "Dashboard scope", "Role",
-                    "Litres per MT", "Supply cycle basis",
+                    "Litres per MT", "Supply cycle basis", "Early resupply rule",
                 ]
                 total_report_info_values = [
                     APP_VERSION, datetime.now().strftime("%Y-%m-%d %H:%M"),
                     f"{total_start_date} to {total_end_date}", "All cycles", role, LITRES_PER_MT,
                     "Month in 'Type of supply' (e.g. Oct 3rd Supply)",
+                    "Supplies less than 7 days after the site's previous supply are "
+                    "listed in 'Early Resupply (<7 Days)'",
                 ]
                 if is_admin:
                     total_report_info_items.extend(["Projection date", "Fuel projection method"])
