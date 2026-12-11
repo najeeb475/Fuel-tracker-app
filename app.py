@@ -40,7 +40,7 @@ VARIANCE_LABELS = {
 }
 
 COOKIE_TTL_SECONDS = 30 * 24 * 60 * 60
-APP_VERSION = "2026-12-08 early resupply under 7 days check"
+APP_VERSION = "2026-12-11 sequence-based CPD pairing, day-first dates and audit trace"
 LITRES_PER_MT = 1960  # 1 Metric Ton of fuel = 1,960 litres
 CPD_QUEUE_PENDING = "Pending"
 CPD_QUEUE_CHECKED = "Checked"
@@ -106,7 +106,32 @@ def unwrap_value(val):
 
 
 def to_date_column(series):
-    out = pd.to_datetime(series, errors="coerce")
+    """Parse dates deterministically: ISO text, day-first dd/mm/yyyy text,
+    real datetimes and Excel day serials.
+
+    Pandas infers one format from the first row, so an ambiguous leading date
+    (for example 02/11/2026) can silently flip a whole dd/mm/yyyy column to
+    month-first (11 Feb) and reorder the supplies. ISO dates are parsed first
+    so stored yyyy-mm-dd values never pass through day-first parsing; any
+    remaining text is read day-first, keeping the entered day and month.
+    """
+    if isinstance(series, pd.Series) and pd.api.types.is_numeric_dtype(series):
+        numeric = pd.to_numeric(series, errors="coerce")
+        serial = numeric.where(numeric.between(20000, 80000))
+        return pd.to_datetime(serial, unit="D", origin="1899-12-30")
+    if isinstance(series, pd.Series) and pd.api.types.is_datetime64_any_dtype(series):
+        out = series.copy()
+    else:
+        text = series.astype("string").str.strip()
+        out = pd.Series(pd.NaT, index=text.index, dtype="datetime64[us]")
+        for fmt in ("%Y-%m-%d", "%Y-%m-%d %H:%M:%S", "%Y/%m/%d", "%Y-%m-%dT%H:%M:%S"):
+            pending = out.isna() & text.notna()
+            if not pending.any():
+                break
+            out.loc[pending] = pd.to_datetime(text[pending], format=fmt, errors="coerce")
+        pending = out.isna() & text.notna()
+        if pending.any():
+            out.loc[pending] = pd.to_datetime(text[pending], dayfirst=True, errors="coerce")
     if getattr(out.dt, "tz", None) is not None:
         out = out.dt.tz_localize(None)
     return out
@@ -137,6 +162,29 @@ def supply_cycle_parts(dates, types):
         ]
     sort_key = (year * 100 + month).astype("float64")
     return labels, sort_key
+
+
+def supply_sequence_sort(df):
+    """Order each site's supplies the way CPD pairs them.
+
+    Cycle month first, then the supply number in 'Type of supply' (1st, 2nd,
+    3rd...), then the date as a tie-breaker. This keeps 'Oct 2nd after
+    Oct 1st', 'Nov 1st after Oct 2nd' and 'Dec 1st after the last November
+    supply' regardless of upload order or a delivery dated in the next month.
+    """
+    out = df.copy()
+    labels, cycle_key = supply_cycle_parts(
+        get_col(out, "Supply Date"), get_col(out, "Type of supply", "")
+    )
+    numbers = get_col(out, "Type of supply", "").astype(str).str.extract(
+        r"(\d+)\s*(?:st|nd|rd|th)", expand=False
+    )
+    out["__cycle_label__"] = labels.astype("string").fillna("")
+    out["__cycle_key__"] = pd.to_numeric(cycle_key, errors="coerce").fillna(0)
+    out["__ordinal__"] = pd.to_numeric(numbers, errors="coerce").fillna(0).astype(int)
+    return out.sort_values(
+        ["Site ID", "__cycle_key__", "__ordinal__", "Supply Date"], kind="stable"
+    ).reset_index(drop=True)
 
 
 def supply_upsert_key(site_id, supply_day, type_value, cycle_label):
@@ -1381,7 +1429,16 @@ if st.session_state.role == "Admin":
 
 # ---------- 6. CONSUMPTION MODEL ----------
 def build_consumption_model(base_df, today, recent_days, due_soon_days):
-    d = base_df.sort_values(["Site ID", "Supply Date"]).reset_index(drop=True).copy()
+    # Sort on real dates so each supply's baseline is always the earlier
+    # delivery, even if the caller passes text dates in upload order.
+    d = base_df.copy()
+    d["Supply Date"] = to_date_column(d["Supply Date"])
+    # Pair each supply with the one before it in the supply sequence (cycle,
+    # supply number, then date), so CPD always measures the earlier delivery
+    # against the later one whichever way the file was ordered.
+    d = supply_sequence_sort(d).drop(
+        columns=["__cycle_label__", "__cycle_key__", "__ordinal__"]
+    )
 
     supplied = num_col(d, "QTY supplied Tank 1") + num_col(d, "QTY supplied Tank 2")
     before = num_col(d, "Qty before supply Tank 1") + num_col(d, "Qty before supply Tank 2")
@@ -1433,13 +1490,18 @@ def build_consumption_model(base_df, today, recent_days, due_soon_days):
     # Spell out why a supply produced no CPD, so an N/A row is explainable.
     d["CPD Reason"] = ""
     no_prev = d["Prev_Supply_Date"].isna()
-    no_gap = (~no_prev) & ~(d["Days_Diff"] > 0)
+    same_day = (~no_prev) & d["Days_Diff"].eq(0)
+    backwards = (~no_prev) & d["Days_Diff"].lt(0)
     consumption = d["Total_Consumed"].fillna(0)
     zero_use = (~no_prev) & (d["Days_Diff"] > 0) & (consumption <= 0)
     no_target = ((~no_prev) & (d["Days_Diff"] > 0) & (consumption > 0)
                  & d["Approved CPD (Effective)"].isna())
     d.loc[no_prev, "CPD Reason"] = "No earlier supply recorded for this site"
-    d.loc[no_gap, "CPD Reason"] = "Previous supply is on the same date"
+    d.loc[same_day, "CPD Reason"] = "Previous supply is on the same date"
+    d.loc[backwards, "CPD Reason"] = (
+        "Previous supply in the sequence is dated after this supply "
+        "(check Supply Date or Type of supply)"
+    )
     d.loc[zero_use, "CPD Reason"] = "Consumption is zero or negative (check before-supply readings)"
     d.loc[no_target, "CPD Reason"] = "No approved CPD on record"
 
@@ -2035,7 +2097,7 @@ def prepare_early_resupply_report(df, is_admin):
     detail = prepare_all_cycle_supply_export(df, is_admin)
     days = pd.to_numeric(get_col(df, "Days_Diff"), errors="coerce")
     previous = pd.to_datetime(get_col(df, "Prev_Supply_Date"), errors="coerce")
-    early = previous.notna() & days.notna() & days.lt(7)
+    early = previous.notna() & days.notna() & days.ge(0) & days.lt(7)
 
     columns = [
         c for c in lead_columns if c == "Resupply Warning" or c in detail.columns
@@ -2048,6 +2110,98 @@ def prepare_early_resupply_report(df, is_admin):
     flagged = flagged[columns]
     sort_columns = [c for c in ("Site ID", "Supply Date") if c in flagged.columns]
     return flagged.sort_values(sort_columns, kind="stable").reset_index(drop=True)
+
+
+def prepare_cpd_trace_report(df):
+    """Audit trail for every supply's CPD calculation.
+
+    Shows the previous supply the app used, the tank levels on both sides of
+    the gap, the litres consumed and the days counted, so a figure that looks
+    wrong can be checked step by step against the raw readings.
+    """
+    columns = [
+        "Site ID", "Region", "Cluster", "Zones", "Supply Cycle", "Supply Date",
+        "Type of supply", "Supply Sequence", "Previous Supply Date",
+        "Previous Supply Type", "Days Since Previous Supply",
+        "Prev Before T1", "Prev Supplied T1", "Prev Before T2", "Prev Supplied T2",
+        "Previous Level After Supply", "Before T1", "Before T2",
+        "Before Supply Level", "Consumed Since Previous", "Estimated CPD",
+        "Approved CPD (Effective)", "CPD Variance", "CPD Basis",
+    ]
+    if df.empty:
+        return pd.DataFrame(columns=columns)
+
+    out = df.copy()
+    out["Supply Date"] = pd.to_datetime(out["Supply Date"], errors="coerce")
+    # Same pairing as the model: previous supply in the cycle/type sequence.
+    out = supply_sequence_sort(out)
+
+    levels = pd.DataFrame({
+        "Site ID": out["Site ID"].astype(str),
+        "Before T1": num_col(out, "Qty before supply Tank 1"),
+        "Supplied T1": num_col(out, "QTY supplied Tank 1"),
+        "Before T2": num_col(out, "Qty before supply Tank 2"),
+        "Supplied T2": num_col(out, "QTY supplied Tank 2"),
+        "Type of supply": get_col(out, "Type of supply", "").astype(str),
+        "Supply Date": out["Supply Date"],
+    })
+    previous = levels.groupby("Site ID", sort=False)[
+        ["Before T1", "Supplied T1", "Before T2", "Supplied T2",
+         "Type of supply", "Supply Date"]
+    ].shift(1)
+
+    days = (levels["Supply Date"] - previous["Supply Date"]).dt.days
+    previous_level = (
+        previous["Before T1"] + previous["Supplied T1"]
+        + previous["Before T2"] + previous["Supplied T2"]
+    )
+    before_level = levels["Before T1"] + levels["Before T2"]
+    consumed = (previous_level - before_level).round(2)
+    cpd = (consumed.clip(lower=0) / days.where(days.gt(0))).round(2)
+
+    basis = pd.Series("", index=out.index, dtype=object)
+    no_previous = previous["Supply Date"].isna()
+    same_day = (~no_previous) & days.eq(0)
+    backwards = (~no_previous) & days.lt(0)
+    zero_use = (~no_previous) & days.gt(0) & consumed.le(0)
+    basis[no_previous] = "No earlier supply recorded for this site"
+    basis[same_day] = "Previous supply is on the same date"
+    basis[backwards] = (
+        "Previous supply in the sequence is dated after this supply "
+        "(check Supply Date or Type of supply)"
+    )
+    basis[zero_use] = "Consumption is zero or negative (check before-supply readings)"
+
+    approved = pd.to_numeric(get_col(out, "Approved CPD (Effective)"), errors="coerce")
+    trace = pd.DataFrame({
+        "Site ID": out["Site ID"],
+        "Region": get_col(out, "Region", ""),
+        "Cluster": get_col(out, "Cluster", ""),
+        "Zones": get_col(out, "Zones", ""),
+        "Supply Cycle": get_col(out, "Supply Cycle", ""),
+        "Supply Date": out["Supply Date"],
+        "Type of supply": get_col(out, "Type of supply", ""),
+    })
+    trace["Supply Sequence"] = (
+        out["__cycle_label__"] + " #" + out["__ordinal__"].astype(str)
+    ).str.strip()
+    trace["Previous Supply Date"] = previous["Supply Date"]
+    trace["Previous Supply Type"] = previous["Type of supply"]
+    trace["Days Since Previous Supply"] = days
+    trace["Prev Before T1"] = previous["Before T1"].round(2)
+    trace["Prev Supplied T1"] = previous["Supplied T1"].round(2)
+    trace["Prev Before T2"] = previous["Before T2"].round(2)
+    trace["Prev Supplied T2"] = previous["Supplied T2"].round(2)
+    trace["Previous Level After Supply"] = previous_level.round(2)
+    trace["Before T1"] = levels["Before T1"].round(2)
+    trace["Before T2"] = levels["Before T2"].round(2)
+    trace["Before Supply Level"] = before_level.round(2)
+    trace["Consumed Since Previous"] = consumed
+    trace["Estimated CPD"] = cpd
+    trace["Approved CPD (Effective)"] = approved
+    trace["CPD Variance"] = (approved - cpd).round(2)
+    trace["CPD Basis"] = basis
+    return fmt_date_cols(trace[columns], ["Supply Date", "Previous Supply Date"]).reset_index(drop=True)
 
 
 def cohort_comparison(sites_df, recent_days):
@@ -2862,6 +3016,9 @@ with current_dashboard_tab:
                         "above 10 L/day) and validation status. "
                         "'Early Resupply (<7 Days)' lists any supply delivered less than 7 days after "
                         "the site's previous supply, with full supply details. "
+                        "'CPD Calculation Trace' audits every CPD step by step: previous supply date, "
+                        "tank readings, litres consumed, days between supplies and the resulting CPD "
+                        "(consumed litres / days). "
                         "'Fuel Projection' recalculates fuel and days left for the download date."
                     )
                 else:
@@ -2965,6 +3122,9 @@ with current_dashboard_tab:
                 cpd_history_report_df = (
                     prepare_cpd_history_report(filtered_math_df) if is_admin else pd.DataFrame()
                 )
+                cpd_trace_df = (
+                    prepare_cpd_trace_report(filtered_math_df) if is_admin else pd.DataFrame()
+                )
                 export_fuel_projection_df = (
                     prepare_fuel_projection_report(filtered_sites, date.today())
                     if is_admin else pd.DataFrame()
@@ -2982,6 +3142,9 @@ with current_dashboard_tab:
                         cpd_history_report_df.to_excel(
                             writer, index=False, sheet_name="CPD History"
                         )
+                        cpd_trace_df.to_excel(
+                            writer, index=False, sheet_name="CPD Calculation Trace"
+                        )
                         export_fuel_projection_df.to_excel(
                             writer, index=False, sheet_name="Fuel Projection"
                         )
@@ -2998,10 +3161,16 @@ with current_dashboard_tab:
                     ]
                     if is_admin:
                         report_info_items.extend([
-                            "CPD history scope", "Projection date", "Fuel projection method"
+                            "CPD history scope", "CPD calculation",
+                            "Projection date", "Fuel projection method"
                         ])
                         report_info_values.extend([
                             "Selected cycle only (one row per site, side-by-side cycle blocks)",
+                            "(previous supply's tank levels after supply - current before-supply "
+                            "levels) / days between supplies. The previous supply is the earlier "
+                            "delivery in the cycle/type sequence (Oct 2nd after Oct 1st, Nov 1st "
+                            "after Oct 2nd, Dec 1st after the last November supply). Clipped at 0 "
+                            "and skipped when days <= 0. See 'CPD Calculation Trace' for each step.",
                             date.today().isoformat(),
                             "max(last recorded fuel level - CPD * days since last supply, 0); "
                             "days left = projected fuel level / CPD",
@@ -3268,6 +3437,9 @@ with total_dashboard_tab:
                     "'Site Supplies' shows each site's total for the row's supply cycle, not its "
                     "all-cycle total. 'Early Resupply (<7 Days)' lists any supply delivered less "
                     "than 7 days after the site's previous supply, with full supply details. "
+                    "'CPD Calculation Trace' audits every CPD step by step: previous supply date, "
+                    "tank readings, litres consumed, days between supplies and the resulting CPD "
+                    "(consumed litres / days) so any figure can be checked against the manual math. "
                     "'Fuel Projection' recalculates fuel and days left for the download date."
                 )
             else:
@@ -3280,6 +3452,9 @@ with total_dashboard_tab:
             export_supply_df = prepare_all_cycle_supply_export(total_filtered, is_admin)
             export_total_cpd_history_df = (
                 prepare_cpd_history_report(total_filtered) if is_admin else pd.DataFrame()
+            )
+            export_total_cpd_trace_df = (
+                prepare_cpd_trace_report(total_filtered) if is_admin else pd.DataFrame()
             )
             export_total_fuel_projection_df = (
                 prepare_fuel_projection_report(total_projection_sites, date.today())
@@ -3300,6 +3475,9 @@ with total_dashboard_tab:
                     export_total_cpd_history_df.to_excel(
                         writer, index=False, sheet_name="CPD History"
                     )
+                    export_total_cpd_trace_df.to_excel(
+                        writer, index=False, sheet_name="CPD Calculation Trace"
+                    )
                     export_total_fuel_projection_df.to_excel(
                         writer, index=False, sheet_name="Fuel Projection"
                     )
@@ -3315,8 +3493,15 @@ with total_dashboard_tab:
                     "listed in 'Early Resupply (<7 Days)'",
                 ]
                 if is_admin:
-                    total_report_info_items.extend(["Projection date", "Fuel projection method"])
+                    total_report_info_items.extend([
+                        "CPD calculation", "Projection date", "Fuel projection method"
+                    ])
                     total_report_info_values.extend([
+                        "(previous supply's tank levels after supply - current before-supply "
+                        "levels) / days between supplies. The previous supply is the earlier "
+                        "delivery in the cycle/type sequence (Oct 2nd after Oct 1st, Nov 1st "
+                        "after Oct 2nd, Dec 1st after the last November supply). Clipped at 0 "
+                        "and skipped when days <= 0. See 'CPD Calculation Trace' for each step.",
                         date.today().isoformat(),
                         "max(last recorded fuel level - CPD * days since last supply, 0); "
                         "days left = projected fuel level / CPD",
