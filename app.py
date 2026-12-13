@@ -40,7 +40,7 @@ VARIANCE_LABELS = {
 }
 
 COOKIE_TTL_SECONDS = 30 * 24 * 60 * 60
-APP_VERSION = "2026-12-13 early-resupply rule, sequence-based CPD pairing, day-first dates and audit trace"
+APP_VERSION = "2026-12-13 empty-database upload fix, early-resupply rule, sequence-based CPD pairing, day-first dates and audit trace"
 LITRES_PER_MT = 1960  # 1 Metric Ton of fuel = 1,960 litres
 CPD_QUEUE_PENDING = "Pending"
 CPD_QUEUE_CHECKED = "Checked"
@@ -217,6 +217,16 @@ def cpd_change_payload(previous_cpd, new_cpd, source, note=""):
         "CPD Checked At": None,
         "CPD Checked By": "",
     }
+
+
+def previous_uploaded_cpd(df_raw, doc_id):
+    """Approved CPD already stored for a record an upload is about to overwrite."""
+    if doc_id is None or df_raw is None or "doc_id" not in df_raw.columns:
+        return 0.0
+    matches = df_raw.loc[df_raw["doc_id"].astype(str) == str(doc_id)]
+    if matches.empty:
+        return 0.0
+    return safe_float(matches.iloc[0].get("Approved CPD", 0.0))
 
 
 def add_cpd_update_to_batch(batch, doc_id, previous_cpd, new_cpd, source, note=""):
@@ -1263,9 +1273,7 @@ elif input_method == "Upload Excel File":
                                 used_docs.add(str(doc_id))
                                 batch.update(db.collection("supplies").document(str(doc_id)), record)
                                 if has_approved_cpd and uploaded_cpd > 0:
-                                    previous_cpd = safe_float(
-                                        df_raw.loc[df_raw["doc_id"] == doc_id].iloc[0].get("Approved CPD", 0.0)
-                                    )
+                                    previous_cpd = previous_uploaded_cpd(df_raw, doc_id)
                                     add_cpd_update_to_batch(
                                         batch, doc_id, previous_cpd, uploaded_cpd, "Upload Excel File"
                                     )
@@ -1275,6 +1283,7 @@ elif input_method == "Upload Excel File":
                                 if has_approved_cpd and uploaded_cpd > 0:
                                     record.update(cpd_change_payload(0.0, uploaded_cpd, "Upload Excel File"))
                                 batch.set(ref, record)
+                                used_docs.add(str(ref.id))
                                 existing[row["__key__"]] = ref.id
                                 existing_by_day.setdefault(
                                     (str(row["Site ID"]), supply_day.date()), []
