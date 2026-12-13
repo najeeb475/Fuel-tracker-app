@@ -4,6 +4,7 @@ import hmac
 import io
 import os
 import re
+import time
 from datetime import date, datetime, timedelta, timezone
 
 import firebase_admin
@@ -40,7 +41,7 @@ VARIANCE_LABELS = {
 }
 
 COOKIE_TTL_SECONDS = 30 * 24 * 60 * 60
-APP_VERSION = "2026-12-13 empty-database upload fix, early-resupply rule, sequence-based CPD pairing, day-first dates and audit trace"
+APP_VERSION = "2026-12-13 free-plan quota fix: 2-hour snapshot with document-level refresh, single-write updates, resumable uploads, early-resupply rule, sequence-based CPD pairing, day-first dates and audit trace"
 LITRES_PER_MT = 1960  # 1 Metric Ton of fuel = 1,960 litres
 CPD_QUEUE_PENDING = "Pending"
 CPD_QUEUE_CHECKED = "Checked"
@@ -229,6 +230,25 @@ def previous_uploaded_cpd(df_raw, doc_id):
     return safe_float(matches.iloc[0].get("Approved CPD", 0.0))
 
 
+def upload_record_unchanged(stored, record):
+    """True when Firestore already stores exactly what this upload row would write."""
+    if stored is None:
+        return False
+    for field, new_value in record.items():
+        stored_value = stored.get(field)
+        if field == "Supply Date":
+            old_day = pd.to_datetime(stored_value, errors="coerce")
+            new_day = pd.to_datetime(new_value, errors="coerce")
+            if pd.isnull(old_day) or pd.isnull(new_day) or old_day.date() != new_day.date():
+                return False
+        elif isinstance(new_value, (int, float)) and not isinstance(new_value, bool):
+            if abs(safe_float(stored_value) - float(new_value)) > 1e-6:
+                return False
+        elif str(stored_value if stored_value is not None else "") != str(new_value):
+            return False
+    return True
+
+
 def add_cpd_update_to_batch(batch, doc_id, previous_cpd, new_cpd, source, note=""):
     previous = safe_float(previous_cpd)
     updated = safe_float(new_cpd)
@@ -334,8 +354,16 @@ def init_firebase():
 db = init_firebase()
 
 
-@st.cache_data(ttl=600, show_spinner=False)
-def collection_df(collection_name):
+SNAPSHOT_TTL_SECONDS = 2 * 60 * 60
+
+
+@st.cache_resource
+def _snapshot_store():
+    """Server-wide copy of each collection, so page reruns cost no Firestore reads."""
+    return {}
+
+
+def _stream_collection(collection_name):
     rows = []
     for doc in db.collection(collection_name).stream():
         row = {k: unwrap_value(v) for k, v in (doc.to_dict() or {}).items()}
@@ -344,13 +372,61 @@ def collection_df(collection_name):
     return pd.DataFrame(rows)
 
 
+def collection_df(collection_name):
+    store = _snapshot_store()
+    entry = store.get(collection_name)
+    if entry is not None and time.time() - entry["loaded_at"] <= SNAPSHOT_TTL_SECONDS:
+        return entry["df"].copy()
+    try:
+        df = _stream_collection(collection_name)
+    except Exception:
+        if entry is not None:
+            # Keep showing the last good snapshot instead of an empty dashboard.
+            return entry["df"].copy()
+        raise
+    store[collection_name] = {"df": df, "loaded_at": time.time()}
+    return df.copy()
+
+
+def invalidate_collection(collection_name):
+    _snapshot_store().pop(collection_name, None)
+
+
+def patch_collection_docs(collection_name, doc_ids, deleted=False):
+    """Refresh only the documents an edit touched, instead of re-streaming all of them."""
+    ids = {str(i) for i in doc_ids if i}
+    if not ids:
+        return
+    store = _snapshot_store()
+    entry = store.get(collection_name)
+    if entry is None or entry["df"].empty or "doc_id" not in entry["df"].columns:
+        invalidate_collection(collection_name)
+        return
+    df = entry["df"]
+    df = df[~df["doc_id"].astype(str).isin(ids)].reset_index(drop=True)
+    if not deleted:
+        new_rows = []
+        try:
+            for doc_id in ids:
+                snap = db.collection(collection_name).document(doc_id).get()
+                if snap.exists:
+                    row = {k: unwrap_value(v) for k, v in (snap.to_dict() or {}).items()}
+                    row["doc_id"] = snap.id
+                    new_rows.append(row)
+        except Exception:
+            return
+        if new_rows:
+            df = pd.concat([df, pd.DataFrame(new_rows)], ignore_index=True)
+    entry["df"] = df
+
+
 def _load_error_message(label, error):
     text = str(error)
     if "429" in text or "quota" in text.lower():
         return (
             f"{label} load issue: Firestore read quota exceeded (429). Your data is safe — the "
             "Firebase project has used its free daily read quota. It resets at midnight US Pacific. "
-            "Reads are now cached for 10 minutes to stop this recurring."
+            "Data is now cached for 2 hours; use Refresh Data only when you need the latest records."
         )
     return f"{label} load issue: {error}"
 
@@ -519,7 +595,8 @@ if st.sidebar.button(
     use_container_width=True,
     help="Clears cached data and reloads the latest records from the database",
 ):
-    st.cache_data.clear()
+    invalidate_collection("supplies")
+    invalidate_collection("waybills")
     st.session_state.pop("file_to_upload", None)
     st.rerun()
 
@@ -781,13 +858,15 @@ if input_method == "Manual Entry":
                         elif abs(safe_float(approved_cpd) - existing_cpd) > 1e-9:
                             record.update(cpd_change_payload(existing_cpd, approved_cpd, "Manual Entry"))
                         db.collection("supplies").document(str(existing_id)).update(record)
+                        saved_id = existing_id
                         st.success("✅ This site already has a supply on this date with this supply type — it was updated, no duplicate created.")
                     else:
                         if st.session_state.role == "Admin" and safe_float(approved_cpd) > 0:
                             record.update(cpd_change_payload(0.0, approved_cpd, "Manual Entry"))
-                        db.collection("supplies").add(record)
+                        _, saved_ref = db.collection("supplies").add(record)
+                        saved_id = saved_ref.id
                         st.success("✅ Saved successfully!")
-                    st.cache_data.clear()
+                    patch_collection_docs("supplies", [saved_id])
                     st.rerun()
     else:
         st.sidebar.warning("No existing sites are available. Upload supply records before using Manual Entry.")
@@ -833,11 +912,14 @@ elif input_method == "Update Site CPD":
                 try:
                     batch = db.batch()
                     changed = 0
+                    changed_ids = []
                     for _, row in target_rows.iterrows():
-                        changed += int(add_cpd_update_to_batch(
+                        if add_cpd_update_to_batch(
                             batch, row["doc_id"], row.get("Approved CPD", 0.0),
                             new_site_cpd, "Site CPD Update", cpd_note,
-                        ))
+                        ):
+                            changed += 1
+                            changed_ids.append(row["doc_id"])
                     if changed:
                         batch.commit()
                         st.sidebar.success(
@@ -846,7 +928,7 @@ elif input_method == "Update Site CPD":
                         )
                     else:
                         st.sidebar.info("That CPD is already set for the selected record(s).")
-                    st.cache_data.clear()
+                    patch_collection_docs("supplies", changed_ids)
                     st.rerun()
                 except Exception as e:
                     st.sidebar.error(f"Could not update CPD: {e}")
@@ -925,6 +1007,7 @@ elif input_method == "Upload Approved CPDs":
                     pending = 0
                     changed_records = 0
                     changed_sites = 0
+                    changed_ids = []
                     for _, upload_row in matched.iterrows():
                         site_id = upload_row["Site ID"]
                         site_history = df_math[df_math["Site ID"].astype(str) == site_id].sort_values("Supply Date")
@@ -940,6 +1023,7 @@ elif input_method == "Upload Approved CPDs":
                             )
                             site_changed += int(changed)
                             if changed:
+                                changed_ids.append(target_row["doc_id"])
                                 pending += 1
                                 if pending >= 400:
                                     batch.commit()
@@ -960,7 +1044,7 @@ elif input_method == "Upload Approved CPDs":
                             f"⚠️ Skipped {len(unmatched_sites)} unknown Site ID(s): "
                             + ", ".join(unmatched_sites[:10])
                         )
-                    st.cache_data.clear()
+                    patch_collection_docs("supplies", changed_ids)
                     st.rerun()
                 except Exception as e:
                     st.sidebar.error(f"❌ CPD upload failed: {e}")
@@ -1018,20 +1102,22 @@ elif input_method == "Edit Single Record":
                     "Bobtail number": str(new_bobtail),
                     "Type of supply": str(new_type),
                 }
+                previous_record_cpd = safe_float(row_data.get("Approved CPD", 0.0))
+                new_record_cpd = safe_float(new_cpd)
+                if abs(new_record_cpd - previous_record_cpd) >= 1e-9:
+                    update_data.update(
+                        cpd_change_payload(previous_record_cpd, new_record_cpd, "Single Record Edit")
+                    )
                 batch = db.batch()
                 batch.update(db.collection("supplies").document(doc_id), update_data)
-                add_cpd_update_to_batch(
-                    batch, doc_id, row_data.get("Approved CPD", 0.0),
-                    new_cpd, "Single Record Edit",
-                )
                 batch.commit()
                 st.sidebar.success("✅ Record updated!")
-                st.cache_data.clear()
+                patch_collection_docs("supplies", [doc_id])
                 st.rerun()
             elif delete_record:
                 db.collection("supplies").document(doc_id).delete()
                 st.sidebar.success("🗑️ Record deleted!")
-                st.cache_data.clear()
+                patch_collection_docs("supplies", [doc_id], deleted=True)
                 st.rerun()
         else:
             st.sidebar.warning("Could not find this specific record.")
@@ -1063,6 +1149,8 @@ elif input_method == "Bulk Edit (Spreadsheet)":
                 else:
                     batch = db.batch()
                     count = 0
+                    pending = 0
+                    changed_ids = []
                     for idx in edited_df.index:
                         doc_id = bulk_df.loc[idx, "doc_id"]
                         update_data = {}
@@ -1071,23 +1159,36 @@ elif input_method == "Bulk Edit (Spreadsheet)":
                                 continue
                             val = edited_df.loc[idx, col]
                             if col in numeric_edit:
-                                update_data[col] = clean_numeric(val)
+                                new_val = clean_numeric(val)
+                                if abs(new_val - clean_numeric(bulk_df.loc[idx, col])) >= 1e-9:
+                                    update_data[col] = new_val
                             else:
-                                update_data[col] = "" if pd.isnull(val) else str(val)
+                                new_val = "" if pd.isnull(val) else str(val)
+                                old_val = "" if pd.isnull(bulk_df.loc[idx, col]) else str(bulk_df.loc[idx, col])
+                                if new_val != old_val:
+                                    update_data[col] = new_val
+                        if "Approved CPD" in editable_cols:
+                            previous_cpd = safe_float(bulk_df.loc[idx, "Approved CPD"])
+                            edited_cpd = safe_float(edited_df.loc[idx, "Approved CPD"])
+                            if abs(edited_cpd - previous_cpd) >= 1e-9:
+                                update_data.update(
+                                    cpd_change_payload(previous_cpd, edited_cpd, "Bulk Edit")
+                                )
+                        count += 1
                         if update_data:
                             batch.update(db.collection("supplies").document(doc_id), update_data)
-                        if "Approved CPD" in editable_cols:
-                            add_cpd_update_to_batch(
-                                batch, doc_id, bulk_df.loc[idx, "Approved CPD"],
-                                edited_df.loc[idx, "Approved CPD"], "Bulk Edit",
-                            )
-                        count += 1
-                        if count % 400 == 0:
-                            batch.commit()
-                            batch = db.batch()
-                    batch.commit()
-                    st.success(f"✅ Successfully updated {count} records in the database!")
-                    st.cache_data.clear()
+                            changed_ids.append(doc_id)
+                            pending += 1
+                            if pending >= 400:
+                                batch.commit()
+                                batch = db.batch()
+                                pending = 0
+                    if pending:
+                        batch.commit()
+                    st.success(
+                        f"✅ Successfully updated {len(changed_ids)} of {count} records in the database!"
+                    )
+                    patch_collection_docs("supplies", changed_ids)
                     st.rerun()
         else:
             st.warning("No records found for this date.")
@@ -1098,7 +1199,8 @@ elif input_method == "Upload Excel File":
     st.sidebar.subheader("Upload Excel to Database")
     st.sidebar.caption(
         "Safe to re-upload. Each supply is matched on Site ID + Type of supply + "
-        "Supply Cycle; an existing match is updated and only new supplies are added."
+        "Supply Cycle; an existing match is updated and only new supplies are added. "
+        "Rows already identical in the database are skipped."
     )
     uploaded_file = st.sidebar.file_uploader("Choose your Excel or CSV file", type=["xlsx", "csv"])
     if uploaded_file is not None:
@@ -1213,7 +1315,11 @@ elif input_method == "Upload Excel File":
 
                     existing = {}
                     existing_by_day = {}
+                    existing_records = {}
                     if not df_raw.empty and {"Site ID", "Supply Date", "doc_id"} <= set(df_raw.columns):
+                        for doc, stored_row in zip(df_raw["doc_id"], df_raw.to_dict("records")):
+                            if pd.notnull(doc):
+                                existing_records[str(doc)] = stored_row
                         raw_types = (
                             df_raw["Type of supply"] if "Type of supply" in df_raw.columns
                             else pd.Series("", index=df_raw.index)
@@ -1232,6 +1338,7 @@ elif input_method == "Upload Excel File":
                     count = 0
                     skipped = 0
                     new_rows = 0
+                    unchanged_rows = 0
                     used_docs = set()
                     total_rows = len(temp_df)
                     progress_bar = st.sidebar.progress(0.0)
@@ -1271,11 +1378,18 @@ elif input_method == "Upload Excel File":
                                     doc_id = same_day[0]
                             if doc_id:
                                 used_docs.add(str(doc_id))
-                                batch.update(db.collection("supplies").document(str(doc_id)), record)
-                                if has_approved_cpd and uploaded_cpd > 0:
-                                    previous_cpd = previous_uploaded_cpd(df_raw, doc_id)
-                                    add_cpd_update_to_batch(
-                                        batch, doc_id, previous_cpd, uploaded_cpd, "Upload Excel File"
+                                if upload_record_unchanged(existing_records.get(str(doc_id)), record):
+                                    unchanged_rows += 1
+                                else:
+                                    payload = dict(record)
+                                    if has_approved_cpd and uploaded_cpd > 0:
+                                        previous_cpd = previous_uploaded_cpd(df_raw, doc_id)
+                                        if abs(previous_cpd - uploaded_cpd) >= 1e-9:
+                                            payload.update(cpd_change_payload(
+                                                previous_cpd, uploaded_cpd, "Upload Excel File"
+                                            ))
+                                    batch.update(
+                                        db.collection("supplies").document(str(doc_id)), payload
                                     )
                                 existing[row["__key__"]] = doc_id
                             else:
@@ -1297,8 +1411,13 @@ elif input_method == "Upload Excel File":
                                 pending = 0
                         progress_bar.progress(min((count + skipped) / max(total_rows, 1), 1.0))
 
-                    batch.commit()
-                    st.sidebar.success(f"✅ Wrote {count} rows ({new_rows} new, {count - new_rows} updated).")
+                    if pending:
+                        batch.commit()
+                    st.sidebar.success(
+                        f"✅ Processed {count} rows: {new_rows} new, "
+                        f"{count - new_rows - unchanged_rows} updated, "
+                        f"{unchanged_rows} already up to date."
+                    )
                     if merged_rows:
                         st.sidebar.info(
                             f"ℹ️ {merged_rows} duplicate row(s) repeated the same delivery (same site, date, "
@@ -1308,7 +1427,7 @@ elif input_method == "Upload Excel File":
                     if skipped:
                         st.sidebar.warning(f"⚠️ Skipped {skipped} rows with no Site ID or an unparseable Supply Date.")
                     del st.session_state["file_to_upload"]
-                    st.cache_data.clear()
+                    invalidate_collection("supplies")
                     st.rerun()
                 except Exception as e:
                     st.sidebar.error(f"❌ Upload failed: {e}")
@@ -1369,7 +1488,7 @@ if st.session_state.role == "Admin":
                             "Added By": st.session_state.role,
                         })
                         st.sidebar.success("✅ Waybill saved successfully!")
-                        st.cache_data.clear()
+                        invalidate_collection("waybills")
                         st.rerun()
 
     elif waybill_action == VIEW_WAYBILL_OPTION:
@@ -1433,7 +1552,8 @@ if st.session_state.role == "Admin":
                 batch.commit()
             st.success(f"All databases cleared! ({total} documents deleted)")
             st.session_state.confirm_clear = False
-            st.cache_data.clear()
+            invalidate_collection("supplies")
+            invalidate_collection("waybills")
             st.rerun()
 
 # ---------- 6. CONSUMPTION MODEL ----------
@@ -2401,7 +2521,7 @@ def render_cpd_validation_queue():
                         })
                         batch.commit()
                         st.success("✅ CPD update marked as checked.")
-                    st.cache_data.clear()
+                    patch_collection_docs("supplies", [selected_row["doc_id"]])
                     st.rerun()
                 except Exception as e:
                     st.error(f"Could not save the validation action: {e}")
