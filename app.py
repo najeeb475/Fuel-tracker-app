@@ -40,7 +40,7 @@ VARIANCE_LABELS = {
 }
 
 COOKIE_TTL_SECONDS = 30 * 24 * 60 * 60
-APP_VERSION = "2026-12-11 sequence-based CPD pairing, day-first dates and audit trace"
+APP_VERSION = "2026-12-13 early-resupply rule, sequence-based CPD pairing, day-first dates and audit trace"
 LITRES_PER_MT = 1960  # 1 Metric Ton of fuel = 1,960 litres
 CPD_QUEUE_PENDING = "Pending"
 CPD_QUEUE_CHECKED = "Checked"
@@ -2080,11 +2080,13 @@ def prepare_all_cycle_supply_export(df, is_admin):
 
 
 def prepare_early_resupply_report(df, is_admin):
-    """Supplies delivered less than 7 days after the site's previous supply.
+    """Supplies that look like an early resupply.
 
-    The gap is the saved previous-supply difference, so a resupply that
-    crosses a cycle boundary is still caught. The sheet keeps the full
-    supply details for each flagged delivery.
+    A delivery is flagged only when all three checks hold: it arrived fewer
+    than 7 days after the site's previous supply, that previous supply left
+    more than 2,000 L in the tanks, and the consumption signal is abnormal —
+    either the last two CPDs differ by more than 40 L/day, or the tanks held
+    less than 250 L before this supply.
     """
     lead_columns = [
         "Site ID", "Region", "Cluster", "Zones", "Supply Cycle", "Supply Date",
@@ -2097,7 +2099,45 @@ def prepare_early_resupply_report(df, is_admin):
     detail = prepare_all_cycle_supply_export(df, is_admin)
     days = pd.to_numeric(get_col(df, "Days_Diff"), errors="coerce")
     previous = pd.to_datetime(get_col(df, "Prev_Supply_Date"), errors="coerce")
-    early = previous.notna() & days.notna() & days.ge(0) & days.lt(7)
+
+    # Rebuild the cycle/type sequence so the two earlier CPDs and the previous
+    # after-supply level come from the same pairing the model used, whichever
+    # order the caller passed the rows in.
+    work = df.copy()
+    work["Supply Date"] = pd.to_datetime(work["Supply Date"], errors="coerce")
+    _, cycle_key = supply_cycle_parts(work["Supply Date"], get_col(work, "Type of supply"))
+    ordinals = pd.to_numeric(
+        get_col(work, "Type of supply").fillna("").astype(str)
+        .str.extract(r"(\d+)\s*(?:st|nd|rd|th)", expand=False),
+        errors="coerce",
+    ).fillna(0).astype(int)
+    work["__cycle_key__"] = pd.to_numeric(cycle_key, errors="coerce").fillna(0)
+    work["__ordinal__"] = ordinals
+    work = work.sort_values(
+        ["Site ID", "__cycle_key__", "__ordinal__", "Supply Date"], kind="stable"
+    )
+    site = work["Site ID"].astype(str)
+    after_level = (
+        num_col(work, "Qty before supply Tank 1") + num_col(work, "QTY supplied Tank 1")
+        + num_col(work, "Qty before supply Tank 2") + num_col(work, "QTY supplied Tank 2")
+    )
+    before_level = (
+        num_col(work, "Qty before supply Tank 1") + num_col(work, "Qty before supply Tank 2")
+    )
+    cpd = pd.to_numeric(get_col(work, "Estimated CPD"), errors="coerce")
+    checks = pd.DataFrame({
+        "prev_after": after_level.groupby(site, sort=False).shift(1),
+        "cpd_swing": (
+            cpd.groupby(site, sort=False).shift(1) - cpd.groupby(site, sort=False).shift(2)
+        ).abs(),
+        "before": before_level,
+    }).reindex(df.index)
+
+    time_ok = previous.notna() & days.notna() & days.ge(0) & days.lt(7)
+    stock_ok = checks["prev_after"].gt(2000)
+    swing_ok = checks["cpd_swing"].gt(40)
+    low_tank = checks["before"].lt(250)
+    early = time_ok & stock_ok & (swing_ok | low_tank)
 
     columns = [
         c for c in lead_columns if c == "Resupply Warning" or c in detail.columns
@@ -2106,7 +2146,18 @@ def prepare_early_resupply_report(df, is_admin):
     if flagged.empty:
         return pd.DataFrame(columns=columns)
 
-    flagged["Resupply Warning"] = "⚠️ Less than 7 days since previous supply"
+    warning = pd.Series("", index=df.index, dtype=object)
+    warning[early & swing_ok & low_tank] = (
+        "⚠️ Early resupply: <7 days, previous stock >2,000 L, "
+        "CPD swing >40 L/day and tank below 250 L"
+    )
+    warning[early & swing_ok & ~low_tank] = (
+        "⚠️ Early resupply: <7 days, previous stock >2,000 L and CPD swing >40 L/day"
+    )
+    warning[early & ~swing_ok & low_tank] = (
+        "⚠️ Early resupply: <7 days, previous stock >2,000 L and tank below 250 L"
+    )
+    flagged["Resupply Warning"] = warning.reindex(detail.index)
     flagged = flagged[columns]
     sort_columns = [c for c in ("Site ID", "Supply Date") if c in flagged.columns]
     return flagged.sort_values(sort_columns, kind="stable").reset_index(drop=True)
@@ -3014,8 +3065,10 @@ with current_dashboard_tab:
                         "has one row per site with this cycle as its own column block: the cycle's "
                         "calculated supply CPDs, average, latest CPD, approved CPD, variance (flagged "
                         "above 10 L/day) and validation status. "
-                        "'Early Resupply (<7 Days)' lists any supply delivered less than 7 days after "
-                        "the site's previous supply, with full supply details. "
+                        "'Early Resupply (<7 Days)' flags a delivery less than 7 days after the "
+                        "previous one when that supply left more than 2,000 L in the tanks and "
+                        "either the last two CPDs differ by more than 40 L/day or the tanks held "
+                        "less than 250 L before the new supply. "
                         "'CPD Calculation Trace' audits every CPD step by step: previous supply date, "
                         "tank readings, litres consumed, days between supplies and the resulting CPD "
                         "(consumed litres / days). "
@@ -3025,8 +3078,9 @@ with current_dashboard_tab:
                     st.caption(
                         f"The download contains only {selected_cycle}. 'Site Supplies' has one row per supply "
                         "and 'Site Totals' summarizes each site. Admin-only CPD and consumption fields are "
-                        "excluded. 'Early Resupply (<7 Days)' flags supplies delivered less than 7 days after "
-                        "the site's previous supply."
+                        "excluded. 'Early Resupply (<7 Days)' flags a delivery less than 7 days after "
+                        "the previous one when that supply left more than 2,000 L and either the last "
+                        "two CPDs swung by more than 40 L/day or the tanks held less than 250 L."
                     )
                 drop_cols = [
                     "_status_key", "__cycle_sort__", "doc_id", "CPD Variance", "Variance Status",
@@ -3156,8 +3210,9 @@ with current_dashboard_tab:
                         APP_VERSION, datetime.now().strftime("%Y-%m-%d %H:%M"),
                         f"{start_date} to {end_date}", selected_cycle, LITRES_PER_MT,
                         "Month in 'Type of supply' (e.g. Oct 3rd Supply)",
-                        "Supplies less than 7 days after the site's previous supply are "
-                        "listed in 'Early Resupply (<7 Days)'",
+                        "A supply <7 days after the previous one, which left >2,000 L, and "
+                        "either the last two CPDs differ by >40 L/day or the tank held "
+                        "<250 L before supply; listed in 'Early Resupply (<7 Days)'",
                     ]
                     if is_admin:
                         report_info_items.extend([
@@ -3435,8 +3490,10 @@ with total_dashboard_tab:
                     "CPD and variance (flagged above 10 L/day) in the latest two cycles' blocks. These "
                     "follow new cycles automatically. Cycles are never averaged together. "
                     "'Site Supplies' shows each site's total for the row's supply cycle, not its "
-                    "all-cycle total. 'Early Resupply (<7 Days)' lists any supply delivered less "
-                    "than 7 days after the site's previous supply, with full supply details. "
+                    "all-cycle total. 'Early Resupply (<7 Days)' flags a delivery less than "
+                    "7 days after the previous one when that supply left more than 2,000 L and "
+                    "either the last two CPDs differ by more than 40 L/day or the tanks held "
+                    "less than 250 L before the new supply. "
                     "'CPD Calculation Trace' audits every CPD step by step: previous supply date, "
                     "tank readings, litres consumed, days between supplies and the resulting CPD "
                     "(consumed litres / days) so any figure can be checked against the manual math. "
@@ -3445,8 +3502,10 @@ with total_dashboard_tab:
             else:
                 st.caption(
                     "Team downloads exclude Admin-only CPD, consumption, projection and variance "
-                    "fields. 'Early Resupply (<7 Days)' still flags supplies delivered less than "
-                    "7 days after the site's previous supply."
+                    "fields. 'Early Resupply (<7 Days)' still flags a delivery less than 7 days "
+                    "after the previous one when that supply left more than 2,000 L and either "
+                    "the last two CPDs swung by more than 40 L/day or the tanks held less than "
+                    "250 L before the new supply."
                 )
 
             export_supply_df = prepare_all_cycle_supply_export(total_filtered, is_admin)
@@ -3489,8 +3548,9 @@ with total_dashboard_tab:
                     APP_VERSION, datetime.now().strftime("%Y-%m-%d %H:%M"),
                     f"{total_start_date} to {total_end_date}", "All cycles", role, LITRES_PER_MT,
                     "Month in 'Type of supply' (e.g. Oct 3rd Supply)",
-                    "Supplies less than 7 days after the site's previous supply are "
-                    "listed in 'Early Resupply (<7 Days)'",
+                    "A supply <7 days after the previous one, which left >2,000 L, and "
+                    "either the last two CPDs differ by >40 L/day or the tank held "
+                    "<250 L before supply; listed in 'Early Resupply (<7 Days)'",
                 ]
                 if is_admin:
                     total_report_info_items.extend([
