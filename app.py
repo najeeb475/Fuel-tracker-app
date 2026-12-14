@@ -41,7 +41,7 @@ VARIANCE_LABELS = {
 }
 
 COOKIE_TTL_SECONDS = 30 * 24 * 60 * 60
-APP_VERSION = "2026-12-13 free-plan quota fix: 2-hour snapshot with document-level refresh, single-write updates, resumable uploads, early-resupply rule, sequence-based CPD pairing, day-first dates and audit trace"
+APP_VERSION = "2026-12-14 upload replacement fix: upload always saves the uploaded row as the newest record and deletes stale duplicates for the same site and date so calculations only use the new record"
 LITRES_PER_MT = 1960  # 1 Metric Ton of fuel = 1,960 litres
 CPD_QUEUE_PENDING = "Pending"
 CPD_QUEUE_CHECKED = "Checked"
@@ -228,6 +228,32 @@ def previous_uploaded_cpd(df_raw, doc_id):
     if matches.empty:
         return 0.0
     return safe_float(matches.iloc[0].get("Approved CPD", 0.0))
+
+
+def _record_timestamp(value):
+    if value is None or value == "":
+        return pd.NaT
+    ts = pd.to_datetime(value, errors="coerce")
+    if pd.isna(ts):
+        return pd.NaT
+    ts = pd.Timestamp(ts)
+    if ts.tzinfo is not None:
+        ts = ts.tz_convert(None)
+    return ts
+
+
+def pick_latest_record(doc_ids, stored_records):
+    """Pick the most recently saved document among duplicates for one site and date."""
+    best_id = None
+    best_ts = pd.NaT
+    for doc_id in doc_ids:
+        stored = (stored_records or {}).get(str(doc_id)) or {}
+        ts = _record_timestamp(stored.get("Record Updated At"))
+        if best_id is None:
+            best_id, best_ts = doc_id, ts
+        elif pd.notna(ts) and (pd.isna(best_ts) or ts > best_ts):
+            best_id, best_ts = doc_id, ts
+    return best_id
 
 
 def upload_record_unchanged(stored, record):
@@ -606,10 +632,12 @@ df_raw = pd.DataFrame()
 df_math = pd.DataFrame()
 df_waybills = pd.DataFrame()
 dropped_supply_rows = 0
+duplicate_supply_details = []
 
 
 def prepare_supplies(df):
-    global dropped_supply_rows
+    global dropped_supply_rows, duplicate_supply_details
+    duplicate_supply_details = []
     if df.empty:
         return df, pd.DataFrame()
 
@@ -639,9 +667,11 @@ def prepare_supplies(df):
         return df, pd.DataFrame()
 
     # Several rows can share one site and date when a delivery was entered
-    # twice (same bobtail, same before-reading, possibly a corrected quantity).
-    # Adding them together doubles the tank level and inflates the next CPD,
-    # so keep the record that leaves the tank fullest instead.
+    # twice (for example an old reading and a corrected one). Adding them
+    # together doubles the tank level, so CPD math uses a single record per
+    # site and date: the most recently saved one (every upload, manual entry
+    # and edit stamps "Record Updated At"). Older legacy records without a
+    # timestamp fall back to the one leaving the tank fullest.
     after_level = (
         num_col(df, "Qty before supply Tank 1") + num_col(df, "QTY supplied Tank 1")
         + num_col(df, "Qty before supply Tank 2") + num_col(df, "QTY supplied Tank 2")
@@ -649,11 +679,30 @@ def prepare_supplies(df):
     supplied_level = (
         num_col(df, "QTY supplied Tank 1") + num_col(df, "QTY supplied Tank 2")
     )
+    if "Record Updated At" in df.columns:
+        updated_at = pd.Series(
+            [_record_timestamp(v) for v in df["Record Updated At"]],
+            index=df.index,
+            dtype="datetime64[ns]",
+        )
+    else:
+        updated_at = pd.Series(pd.NaT, index=df.index, dtype="datetime64[ns]")
+    dup_groups = df.groupby(["Site ID", "Supply Date"], dropna=False).size()
+    duplicate_supply_details = [
+        (str(dup_site), pd.Timestamp(dup_day).strftime("%Y-%m-%d"), int(dup_count))
+        for (dup_site, dup_day), dup_count in dup_groups[dup_groups > 1].items()
+    ]
     df_math = (
-        df.assign(__after_level__=after_level, __supplied__=supplied_level)
-        .sort_values(["Site ID", "Supply Date", "__after_level__", "__supplied__"])
+        df.assign(
+            __after_level__=after_level, __supplied__=supplied_level, __updated_at__=updated_at
+        )
+        .sort_values(
+            ["Site ID", "Supply Date", "__updated_at__", "__after_level__", "__supplied__"],
+            na_position="first",
+            kind="stable",
+        )
         .drop_duplicates(["Site ID", "Supply Date"], keep="last")
-        .drop(columns=["__after_level__", "__supplied__"])
+        .drop(columns=["__after_level__", "__supplied__", "__updated_at__"])
         .reset_index(drop=True)
     )
     return df, df_math
@@ -723,6 +772,18 @@ if db:
     if dropped_supply_rows:
         st.sidebar.warning(
             f"⚠️ {dropped_supply_rows} supply rows skipped (missing/invalid Site ID or Supply Date)."
+        )
+    if duplicate_supply_details:
+        dup_examples = ", ".join(
+            f"{site} ({day})" for site, day, _ in duplicate_supply_details[:5]
+        )
+        more = len(duplicate_supply_details) - 5
+        if more > 0:
+            dup_examples += f" and {more} more"
+        st.sidebar.warning(
+            f"⚠️ {len(duplicate_supply_details)} site/date pair(s) have duplicate records "
+            f"(e.g. {dup_examples}). Calculations use the most recently saved record; "
+            "older duplicates can be removed in Single Record Edit."
         )
 
 if not df_math.empty:
@@ -826,6 +887,7 @@ if input_method == "Manual Entry":
                         "Supply Date": supply_date.strftime("%Y-%m-%d"),
                         "Bobtail number": str(bobtail),
                         "Type of supply": str(supply_type).strip(),
+                        "Record Updated At": datetime.now(timezone.utc).replace(tzinfo=None),
                     }
                     existing_id = None
                     existing_cpd = 0.0
@@ -850,6 +912,25 @@ if input_method == "Manual Entry":
                                     df_raw.loc[df_raw["doc_id"] == doc].iloc[0].get("Approved CPD", 0.0)
                                 )
                                 break
+                        if not existing_id:
+                            # A differing type label must not create a second
+                            # record for the same site and date: update the
+                            # most recently saved record for that day instead.
+                            record_day = pd.Timestamp(supply_date).date()
+                            same_day_docs = df_raw.loc[
+                                (df_raw["Site ID"].astype(str) == record["Site ID"])
+                                & (df_raw["Supply Date"].dt.date == record_day),
+                                "doc_id",
+                            ].dropna().astype(str).tolist()
+                            if same_day_docs:
+                                stored_lookup = {
+                                    str(d): r
+                                    for d, r in zip(df_raw["doc_id"], df_raw.to_dict("records"))
+                                }
+                                existing_id = pick_latest_record(same_day_docs, stored_lookup)
+                                existing_cpd = safe_float(
+                                    stored_lookup.get(str(existing_id), {}).get("Approved CPD", 0.0)
+                                )
 
                     if existing_id:
                         if st.session_state.role != "Admin":
@@ -1101,6 +1182,7 @@ elif input_method == "Edit Single Record":
                     "QTY supplied Tank 2": float(new_q_s_t2),
                     "Bobtail number": str(new_bobtail),
                     "Type of supply": str(new_type),
+                    "Record Updated At": datetime.now(timezone.utc).replace(tzinfo=None),
                 }
                 previous_record_cpd = safe_float(row_data.get("Approved CPD", 0.0))
                 new_record_cpd = safe_float(new_cpd)
@@ -1151,6 +1233,7 @@ elif input_method == "Bulk Edit (Spreadsheet)":
                     count = 0
                     pending = 0
                     changed_ids = []
+                    edit_ts = datetime.now(timezone.utc).replace(tzinfo=None)
                     for idx in edited_df.index:
                         doc_id = bulk_df.loc[idx, "doc_id"]
                         update_data = {}
@@ -1176,6 +1259,7 @@ elif input_method == "Bulk Edit (Spreadsheet)":
                                 )
                         count += 1
                         if update_data:
+                            update_data["Record Updated At"] = edit_ts
                             batch.update(db.collection("supplies").document(doc_id), update_data)
                             changed_ids.append(doc_id)
                             pending += 1
@@ -1287,29 +1371,24 @@ elif input_method == "Upload Excel File":
                         )
                     ]
 
-                    # Rows repeating the same delivery (same site, date, supply
-                    # type and cycle) are the same physical delivery entered
-                    # twice, so one record is kept rather than their quantities
-                    # being added. Adding them doubles the tank level and
-                    # inflates every CPD measured after that date.
+                    # Rows repeating the same site and date are one delivery
+                    # entered twice (possibly an old row and a corrected row
+                    # further down the sheet). CPD math can only use one record
+                    # per site and date, so keep the last row in the file and
+                    # report how many were collapsed instead of storing both.
                     for col in SUPPLY_NUM_COLS:
                         temp_df[col] = temp_df[col].apply(clean_numeric)
                     merged_rows = 0
-                    if temp_df["__key__"].duplicated().any():
-                        merged_rows = int(temp_df["__key__"].duplicated().sum())
-                        temp_df["__after_level__"] = (
-                            temp_df["Qty before supply Tank 1"] + temp_df["QTY supplied Tank 1"]
-                            + temp_df["Qty before supply Tank 2"] + temp_df["QTY supplied Tank 2"]
-                        )
-                        temp_df["__supplied__"] = (
-                            temp_df["QTY supplied Tank 1"] + temp_df["QTY supplied Tank 2"]
-                        )
+                    valid_rows = temp_df["__date__"].notna() & ~temp_df["Site ID"].apply(is_blank_site)
+                    valid_df = temp_df[valid_rows]
+                    if valid_df.duplicated(["Site ID", "__date__"]).any():
+                        merged_rows = int(valid_df.duplicated(["Site ID", "__date__"]).sum())
                         temp_df = (
-                            temp_df.sort_values(
-                                ["Site ID", "Supply Date", "__after_level__", "__supplied__"]
-                            )
-                            .drop_duplicates("__key__", keep="last")
-                            .drop(columns=["__after_level__", "__supplied__"])
+                            pd.concat([
+                                temp_df[~valid_rows],
+                                valid_df.drop_duplicates(["Site ID", "__date__"], keep="last"),
+                            ])
+                            .sort_index()
                             .reset_index(drop=True)
                         )
 
@@ -1340,10 +1419,12 @@ elif input_method == "Upload Excel File":
                     new_rows = 0
                     unchanged_rows = 0
                     used_docs = set()
+                    stale_docs = set()
                     total_rows = len(temp_df)
                     progress_bar = st.sidebar.progress(0.0)
                     batch = db.batch()
                     pending = 0
+                    upload_ts = datetime.now(timezone.utc).replace(tzinfo=None)
 
                     for _, row in temp_df.iterrows():
                         supply_day = row["__date__"]
@@ -1367,21 +1448,35 @@ elif input_method == "Upload Excel File":
                             if has_approved_cpd and uploaded_cpd > 0:
                                 record["Approved CPD"] = uploaded_cpd
                             doc_id = existing.get(row["__key__"])
+                            same_day_key = (str(row["Site ID"]), supply_day.date())
                             if not doc_id:
                                 # A corrected cycle label changes the key; fall back to
                                 # the same site and date so the record is updated, not
                                 # duplicated on top of itself.
-                                same_day = existing_by_day.get(
-                                    (str(row["Site ID"]), supply_day.date()), []
-                                )
-                                if len(same_day) == 1 and same_day[0] not in used_docs:
-                                    doc_id = same_day[0]
+                                same_day = [
+                                    d for d in existing_by_day.get(same_day_key, [])
+                                    if str(d) not in used_docs
+                                ]
+                                if same_day:
+                                    doc_id = pick_latest_record(same_day, existing_records)
                             if doc_id:
-                                used_docs.add(str(doc_id))
-                                if upload_record_unchanged(existing_records.get(str(doc_id)), record):
+                                target_id = str(doc_id)
+                                row_stale = [
+                                    str(d) for d in existing_by_day.get(same_day_key, [])
+                                    if str(d) != target_id and str(d) not in used_docs
+                                ]
+                                for stale_id in row_stale:
+                                    stale_docs.add(stale_id)
+                                    used_docs.add(stale_id)
+                                used_docs.add(target_id)
+                                if (
+                                    not row_stale
+                                    and upload_record_unchanged(existing_records.get(target_id), record)
+                                ):
                                     unchanged_rows += 1
                                 else:
                                     payload = dict(record)
+                                    payload["Record Updated At"] = upload_ts
                                     if has_approved_cpd and uploaded_cpd > 0:
                                         previous_cpd = previous_uploaded_cpd(df_raw, doc_id)
                                         if abs(previous_cpd - uploaded_cpd) >= 1e-9:
@@ -1389,19 +1484,25 @@ elif input_method == "Upload Excel File":
                                                 previous_cpd, uploaded_cpd, "Upload Excel File"
                                             ))
                                     batch.update(
-                                        db.collection("supplies").document(str(doc_id)), payload
+                                        db.collection("supplies").document(target_id), payload
                                     )
                                 existing[row["__key__"]] = doc_id
                             else:
+                                row_stale = [
+                                    str(d) for d in existing_by_day.get(same_day_key, [])
+                                    if str(d) not in used_docs
+                                ]
+                                for stale_id in row_stale:
+                                    stale_docs.add(stale_id)
+                                    used_docs.add(stale_id)
                                 ref = db.collection("supplies").document()
+                                record["Record Updated At"] = upload_ts
                                 if has_approved_cpd and uploaded_cpd > 0:
                                     record.update(cpd_change_payload(0.0, uploaded_cpd, "Upload Excel File"))
                                 batch.set(ref, record)
                                 used_docs.add(str(ref.id))
                                 existing[row["__key__"]] = ref.id
-                                existing_by_day.setdefault(
-                                    (str(row["Site ID"]), supply_day.date()), []
-                                ).append(ref.id)
+                                existing_by_day.setdefault(same_day_key, []).append(ref.id)
                                 new_rows += 1
                             count += 1
                             pending += 1
@@ -1413,16 +1514,30 @@ elif input_method == "Upload Excel File":
 
                     if pending:
                         batch.commit()
+                    if stale_docs:
+                        stale_list = sorted(stale_docs)
+                        for start in range(0, len(stale_list), 400):
+                            delete_batch = db.batch()
+                            for stale_id in stale_list[start:start + 400]:
+                                delete_batch.delete(
+                                    db.collection("supplies").document(stale_id)
+                                )
+                            delete_batch.commit()
                     st.sidebar.success(
                         f"✅ Processed {count} rows: {new_rows} new, "
                         f"{count - new_rows - unchanged_rows} updated, "
                         f"{unchanged_rows} already up to date."
                     )
+                    if stale_docs:
+                        st.sidebar.info(
+                            f"♻️ {len(stale_docs)} old duplicate record(s) for uploaded sites/dates "
+                            "were removed so the uploaded record is the only one used in calculations."
+                        )
                     if merged_rows:
                         st.sidebar.info(
-                            f"ℹ️ {merged_rows} duplicate row(s) repeated the same delivery (same site, date, "
-                            "supply type and cycle). One record was kept per delivery (the one leaving the "
-                            "tank fullest) instead of adding them together."
+                            f"ℹ️ {merged_rows} duplicate row(s) repeated the same site and date. "
+                            "Only the last row for each site and date was saved, replacing the earlier "
+                            "row in the file."
                         )
                     if skipped:
                         st.sidebar.warning(f"⚠️ Skipped {skipped} rows with no Site ID or an unparseable Supply Date.")
@@ -2306,7 +2421,7 @@ def prepare_cpd_trace_report(df):
         "Prev Before T1", "Prev Supplied T1", "Prev Before T2", "Prev Supplied T2",
         "Previous Level After Supply", "Before T1", "Before T2",
         "Before Supply Level", "Consumed Since Previous", "Estimated CPD",
-        "Approved CPD (Effective)", "CPD Variance", "CPD Basis",
+        "Approved CPD (Effective)", "CPD Variance", "CPD Basis", "Record Updated",
     ]
     if df.empty:
         return pd.DataFrame(columns=columns)
@@ -2381,6 +2496,14 @@ def prepare_cpd_trace_report(df):
     trace["Approved CPD (Effective)"] = approved
     trace["CPD Variance"] = (approved - cpd).round(2)
     trace["CPD Basis"] = basis
+    if "Record Updated At" in out.columns:
+        updated_labels = []
+        for value in out["Record Updated At"]:
+            ts = _record_timestamp(value)
+            updated_labels.append("" if pd.isna(ts) else ts.strftime("%Y-%m-%d %H:%M UTC"))
+    else:
+        updated_labels = [""] * len(out)
+    trace["Record Updated"] = updated_labels
     return fmt_date_cols(trace[columns], ["Supply Date", "Previous Supply Date"]).reset_index(drop=True)
 
 
