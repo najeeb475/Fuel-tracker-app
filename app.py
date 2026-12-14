@@ -2,9 +2,11 @@ import base64
 import hashlib
 import hmac
 import io
+import json
 import os
 import re
 import time
+import zlib
 from datetime import date, datetime, timedelta, timezone
 
 import firebase_admin
@@ -41,7 +43,7 @@ VARIANCE_LABELS = {
 }
 
 COOKIE_TTL_SECONDS = 30 * 24 * 60 * 60
-APP_VERSION = "2026-12-14 upload replacement fix: upload always saves the uploaded row as the newest record and deletes stale duplicates for the same site and date so calculations only use the new record"
+APP_VERSION = "2026-12-14 free-plan snapshot storage: compact chunked snapshot (~5 reads per restart instead of one per record), in-memory edit updates, cached admin auth, upload replacement with duplicate cleanup"
 LITRES_PER_MT = 1960  # 1 Metric Ton of fuel = 1,960 litres
 CPD_QUEUE_PENDING = "Pending"
 CPD_QUEUE_CHECKED = "Checked"
@@ -381,6 +383,9 @@ db = init_firebase()
 
 
 SNAPSHOT_TTL_SECONDS = 2 * 60 * 60
+SNAPSHOT_COLLECTION = "app_snapshots"
+SNAPSHOT_FORMAT = 1
+SNAPSHOT_CHUNK_BYTES = 600_000
 
 
 @st.cache_resource
@@ -398,13 +403,146 @@ def _stream_collection(collection_name):
     return pd.DataFrame(rows)
 
 
+def _snapshot_clean_value(value):
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        return {str(k): _snapshot_clean_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_snapshot_clean_value(v) for v in value]
+    try:
+        if pd.isnull(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    if isinstance(value, pd.Timestamp):
+        return {"__datetime__": value.isoformat()}
+    if isinstance(value, datetime):
+        return {"__datetime__": value.isoformat()}
+    if isinstance(value, date):
+        return {"__date__": value.isoformat()}
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
+
+
+def _snapshot_restore_value(value):
+    if isinstance(value, dict):
+        if "__datetime__" in value:
+            ts = pd.to_datetime(value["__datetime__"], errors="coerce")
+            if pd.isna(ts):
+                return None
+            ts = pd.Timestamp(ts)
+            if ts.tzinfo is not None:
+                ts = ts.tz_convert(None)
+            return ts.to_pydatetime()
+        if "__date__" in value:
+            ts = pd.to_datetime(value["__date__"], errors="coerce")
+            return None if pd.isna(ts) else pd.Timestamp(ts).date()
+        return {k: _snapshot_restore_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_snapshot_restore_value(v) for v in value]
+    return value
+
+
+def _write_collection_snapshot(collection_name, df):
+    """Store the whole collection as a few compressed documents.
+
+    The real data still lives one document per record; this snapshot is only a
+    read cache so a restart costs a handful of reads instead of one read per
+    record (which is what exhausted the free Firestore daily read quota).
+    """
+    collection_ref = db.collection(SNAPSHOT_COLLECTION)
+    chunks = []
+    current_chunk = []
+    current_size = 0
+    records = df.to_dict("records") if not df.empty else []
+    for record in records:
+        clean_row = {str(k): _snapshot_clean_value(v) for k, v in record.items()}
+        row_size = len(json.dumps(clean_row, ensure_ascii=False).encode("utf-8")) + 1
+        if current_chunk and current_size + row_size > SNAPSHOT_CHUNK_BYTES:
+            chunks.append(current_chunk)
+            current_chunk = []
+            current_size = 0
+        current_chunk.append(clean_row)
+        current_size += row_size
+    if current_chunk:
+        chunks.append(current_chunk)
+    snapshot_id = f"{time.time_ns()}"
+    for index, chunk in enumerate(chunks):
+        payload = json.dumps(chunk, ensure_ascii=False).encode("utf-8")
+        blob = base64.b64encode(zlib.compress(payload, 6)).decode("ascii")
+        collection_ref.document(f"{collection_name}__chunk_{index:04d}").set({
+            "collection": collection_name,
+            "snapshot_id": snapshot_id,
+            "index": index,
+            "rows": len(chunk),
+            "data": blob,
+        })
+    collection_ref.document(f"{collection_name}__meta").set({
+        "collection": collection_name,
+        "format": SNAPSHOT_FORMAT,
+        "snapshot_id": snapshot_id,
+        "chunk_count": len(chunks),
+        "rows": int(len(df)),
+        "updated_at": datetime.now(timezone.utc).replace(tzinfo=None),
+    })
+
+
+def _read_collection_snapshot(collection_name):
+    collection_ref = db.collection(SNAPSHOT_COLLECTION)
+    meta_snap = collection_ref.document(f"{collection_name}__meta").get()
+    if not meta_snap.exists:
+        return None
+    meta = meta_snap.to_dict() or {}
+    if meta.get("format") != SNAPSHOT_FORMAT or meta.get("collection") != collection_name:
+        return None
+    chunk_count = int(meta.get("chunk_count", 0) or 0)
+    snapshot_id = meta.get("snapshot_id")
+    rows = []
+    for index in range(chunk_count):
+        chunk_snap = collection_ref.document(
+            f"{collection_name}__chunk_{index:04d}"
+        ).get()
+        if not chunk_snap.exists:
+            return None
+        chunk_data = chunk_snap.to_dict() or {}
+        if snapshot_id is None or chunk_data.get("snapshot_id") != snapshot_id:
+            # The snapshot was replaced mid-write or is from another format.
+            return None
+        blob = chunk_data.get("data")
+        if not blob:
+            return None
+        try:
+            payload = json.loads(zlib.decompress(base64.b64decode(blob)).decode("utf-8"))
+        except Exception:
+            return None
+        rows.extend(payload)
+    if chunk_count == 0:
+        return pd.DataFrame()
+    if len(rows) != int(meta.get("rows", len(rows)) or 0):
+        return None
+    decoded = [
+        {k: _snapshot_restore_value(v) for k, v in row.items()} for row in rows
+    ]
+    return pd.DataFrame(decoded)
+
+
 def collection_df(collection_name):
     store = _snapshot_store()
     entry = store.get(collection_name)
     if entry is not None and time.time() - entry["loaded_at"] <= SNAPSHOT_TTL_SECONDS:
         return entry["df"].copy()
     try:
-        df = _stream_collection(collection_name)
+        df = _read_collection_snapshot(collection_name)
+        if df is None:
+            df = _stream_collection(collection_name)
+            try:
+                _write_collection_snapshot(collection_name, df)
+            except Exception:
+                pass
     except Exception:
         if entry is not None:
             # Keep showing the last good snapshot instead of an empty dashboard.
@@ -418,32 +556,64 @@ def invalidate_collection(collection_name):
     _snapshot_store().pop(collection_name, None)
 
 
-def patch_collection_docs(collection_name, doc_ids, deleted=False):
-    """Refresh only the documents an edit touched, instead of re-streaming all of them."""
-    ids = {str(i) for i in doc_ids if i}
-    if not ids:
+def apply_collection_changes(collection_name, updates=None, inserts=None, deletes=None):
+    """Apply writes that were just committed to the in-memory snapshot and save it.
+
+    No documents are read back from Firestore, and the snapshot is rewritten
+    as a few chunk documents, so an edit costs only the writes it truly needs.
+    """
+    updates = {str(k): dict(v) for k, v in (updates or {}).items()}
+    inserts = [(str(k), dict(v)) for k, v in (inserts or [])]
+    deletes = {str(d) for d in (deletes or [])}
+    if not updates and not inserts and not deletes:
         return
     store = _snapshot_store()
     entry = store.get(collection_name)
-    if entry is None or entry["df"].empty or "doc_id" not in entry["df"].columns:
-        invalidate_collection(collection_name)
-        return
-    df = entry["df"]
-    df = df[~df["doc_id"].astype(str).isin(ids)].reset_index(drop=True)
-    if not deleted:
-        new_rows = []
+    if entry is None:
         try:
-            for doc_id in ids:
-                snap = db.collection(collection_name).document(doc_id).get()
-                if snap.exists:
-                    row = {k: unwrap_value(v) for k, v in (snap.to_dict() or {}).items()}
-                    row["doc_id"] = snap.id
-                    new_rows.append(row)
+            df = collection_df(collection_name)
         except Exception:
             return
-        if new_rows:
-            df = pd.concat([df, pd.DataFrame(new_rows)], ignore_index=True)
-    entry["df"] = df
+        entry = store.get(collection_name)
+        if entry is None:
+            entry = {"df": df, "loaded_at": time.time()}
+            store[collection_name] = entry
+    df = entry["df"]
+    records = df.to_dict("records") if not df.empty else []
+    result = []
+    seen = set()
+    for record in records:
+        doc_id = str(record.get("doc_id"))
+        if doc_id in deletes:
+            continue
+        if doc_id in updates:
+            merged = dict(record)
+            merged.update(updates[doc_id])
+            merged["doc_id"] = record.get("doc_id", doc_id)
+            result.append(merged)
+            seen.add(doc_id)
+        else:
+            result.append(record)
+    for doc_id, payload in updates.items():
+        if doc_id not in seen and doc_id not in deletes:
+            merged = dict(payload)
+            merged["doc_id"] = doc_id
+            result.append(merged)
+    for doc_id, payload in inserts:
+        if doc_id in deletes:
+            continue
+        merged = dict(payload)
+        merged["doc_id"] = doc_id
+        result.append(merged)
+    new_df = pd.DataFrame(result)
+    if new_df.empty:
+        new_df = pd.DataFrame(columns=list(df.columns) if len(df.columns) else ["doc_id"])
+    entry["df"] = new_df
+    entry["loaded_at"] = time.time()
+    try:
+        _write_collection_snapshot(collection_name, new_df)
+    except Exception:
+        pass
 
 
 def _load_error_message(label, error):
@@ -452,7 +622,7 @@ def _load_error_message(label, error):
         return (
             f"{label} load issue: Firestore read quota exceeded (429). Your data is safe — the "
             "Firebase project has used its free daily read quota. It resets at midnight US Pacific. "
-            "Data is now cached for 2 hours; use Refresh Data only when you need the latest records."
+            "This version stores a compact snapshot so normal use costs only a few reads per restart."
         )
     return f"{label} load issue: {error}"
 
@@ -500,7 +670,14 @@ def cookie_delete(key):
 
 ADMIN_AUTH_COLLECTION = "app_settings"
 ADMIN_AUTH_DOC_ID = "admin_auth"
+ADMIN_AUTH_CACHE_TTL = 24 * 60 * 60
 PBKDF2_ITERATIONS = 200_000
+_admin_auth_error = False
+
+
+@st.cache_resource
+def _admin_auth_cache():
+    return {}
 
 
 def _hash_password(password, salt=None):
@@ -525,21 +702,35 @@ def _password_matches(password, stored):
 
 
 def _stored_admin_auth():
+    global _admin_auth_error
+    _admin_auth_error = False
+    cache = _admin_auth_cache()
+    entry = cache.get("admin_auth")
+    if entry is not None and time.time() - entry["loaded_at"] <= ADMIN_AUTH_CACHE_TTL:
+        return entry["value"]
     if not db:
-        return None
+        return entry["value"] if entry is not None else None
     try:
         snap = db.collection(ADMIN_AUTH_COLLECTION).document(ADMIN_AUTH_DOC_ID).get()
-        return snap.to_dict() if snap.exists else None
+        value = snap.to_dict() if snap.exists else None
+        cache["admin_auth"] = {"value": value, "loaded_at": time.time()}
+        return value
     except Exception:
-        return None
+        # Quota or network trouble must not lock the admin out: keep using the
+        # last password hash we saw in this server process.
+        _admin_auth_error = True
+        return entry["value"] if entry is not None else None
 
 
 def save_admin_password(new_password):
     if not db:
         raise RuntimeError("Database not connected.")
-    db.collection(ADMIN_AUTH_COLLECTION).document(ADMIN_AUTH_DOC_ID).set(
-        {**_hash_password(new_password), "updated_at": datetime.now(timezone.utc).replace(tzinfo=None)}
-    )
+    payload = {
+        **_hash_password(new_password),
+        "updated_at": datetime.now(timezone.utc).replace(tzinfo=None),
+    }
+    db.collection(ADMIN_AUTH_COLLECTION).document(ADMIN_AUTH_DOC_ID).set(payload)
+    _admin_auth_cache()["admin_auth"] = {"value": payload, "loaded_at": time.time()}
 
 
 def verify_admin_password(password):
@@ -595,6 +786,12 @@ if "logged_in" not in st.session_state or not st.session_state.logged_in:
                 st.session_state.logged_in = True
                 st.session_state.role = "Admin"
                 st.rerun()
+            elif _admin_auth_error:
+                st.error(
+                    "The saved admin password could not be read from the database right now. "
+                    "Use the admin_password from Streamlit secrets for this login, or wait for "
+                    "the Firestore daily quota to reset at midnight US Pacific."
+                )
             else:
                 st.error("Incorrect password.")
     st.stop()
@@ -939,15 +1136,20 @@ if input_method == "Manual Entry":
                         elif abs(safe_float(approved_cpd) - existing_cpd) > 1e-9:
                             record.update(cpd_change_payload(existing_cpd, approved_cpd, "Manual Entry"))
                         db.collection("supplies").document(str(existing_id)).update(record)
-                        saved_id = existing_id
+                        saved_id = str(existing_id)
+                        apply_collection_changes(
+                            "supplies", updates={saved_id: record}
+                        )
                         st.success("✅ This site already has a supply on this date with this supply type — it was updated, no duplicate created.")
                     else:
                         if st.session_state.role == "Admin" and safe_float(approved_cpd) > 0:
                             record.update(cpd_change_payload(0.0, approved_cpd, "Manual Entry"))
                         _, saved_ref = db.collection("supplies").add(record)
-                        saved_id = saved_ref.id
+                        saved_id = str(saved_ref.id)
+                        apply_collection_changes(
+                            "supplies", inserts=[(saved_id, record)]
+                        )
                         st.success("✅ Saved successfully!")
-                    patch_collection_docs("supplies", [saved_id])
                     st.rerun()
     else:
         st.sidebar.warning("No existing sites are available. Upload supply records before using Manual Entry.")
@@ -993,23 +1195,26 @@ elif input_method == "Update Site CPD":
                 try:
                     batch = db.batch()
                     changed = 0
-                    changed_ids = []
+                    changed_updates = {}
                     for _, row in target_rows.iterrows():
+                        previous_cpd = row.get("Approved CPD", 0.0)
                         if add_cpd_update_to_batch(
-                            batch, row["doc_id"], row.get("Approved CPD", 0.0),
+                            batch, row["doc_id"], previous_cpd,
                             new_site_cpd, "Site CPD Update", cpd_note,
                         ):
                             changed += 1
-                            changed_ids.append(row["doc_id"])
+                            changed_updates[str(row["doc_id"])] = cpd_change_payload(
+                                previous_cpd, new_site_cpd, "Site CPD Update", cpd_note
+                            )
                     if changed:
                         batch.commit()
+                        apply_collection_changes("supplies", updates=changed_updates)
                         st.sidebar.success(
                             f"✅ Updated {cpd_site} to {new_site_cpd:,.2f} L/day "
                             f"in {changed} record(s). Added to the validation queue."
                         )
                     else:
                         st.sidebar.info("That CPD is already set for the selected record(s).")
-                    patch_collection_docs("supplies", changed_ids)
                     st.rerun()
                 except Exception as e:
                     st.sidebar.error(f"Could not update CPD: {e}")
@@ -1088,7 +1293,7 @@ elif input_method == "Upload Approved CPDs":
                     pending = 0
                     changed_records = 0
                     changed_sites = 0
-                    changed_ids = []
+                    changed_updates = {}
                     for _, upload_row in matched.iterrows():
                         site_id = upload_row["Site ID"]
                         site_history = df_math[df_math["Site ID"].astype(str) == site_id].sort_values("Supply Date")
@@ -1098,13 +1303,17 @@ elif input_method == "Upload Approved CPDs":
                         row_note = str(upload_row.get("Note", "") or "").strip() or cpd_upload_note
                         site_changed = 0
                         for _, target_row in target_rows.iterrows():
+                            previous_cpd = target_row.get("Approved CPD", 0.0)
                             changed = add_cpd_update_to_batch(
-                                batch, target_row["doc_id"], target_row.get("Approved CPD", 0.0),
+                                batch, target_row["doc_id"], previous_cpd,
                                 upload_row["Approved CPD"], "Approved CPD Upload", row_note,
                             )
                             site_changed += int(changed)
                             if changed:
-                                changed_ids.append(target_row["doc_id"])
+                                changed_updates[str(target_row["doc_id"])] = cpd_change_payload(
+                                    previous_cpd, upload_row["Approved CPD"],
+                                    "Approved CPD Upload", row_note,
+                                )
                                 pending += 1
                                 if pending >= 400:
                                     batch.commit()
@@ -1114,6 +1323,8 @@ elif input_method == "Upload Approved CPDs":
                         changed_sites += int(site_changed > 0)
                     if pending:
                         batch.commit()
+                    if changed_updates:
+                        apply_collection_changes("supplies", updates=changed_updates)
                     st.sidebar.success(
                         f"✅ Updated {changed_sites} site(s) and {changed_records} supply record(s). "
                         "Changes are available in the CPD Validation Queue."
@@ -1125,7 +1336,6 @@ elif input_method == "Upload Approved CPDs":
                             f"⚠️ Skipped {len(unmatched_sites)} unknown Site ID(s): "
                             + ", ".join(unmatched_sites[:10])
                         )
-                    patch_collection_docs("supplies", changed_ids)
                     st.rerun()
                 except Exception as e:
                     st.sidebar.error(f"❌ CPD upload failed: {e}")
@@ -1193,13 +1403,15 @@ elif input_method == "Edit Single Record":
                 batch = db.batch()
                 batch.update(db.collection("supplies").document(doc_id), update_data)
                 batch.commit()
+                apply_collection_changes(
+                    "supplies", updates={str(doc_id): update_data}
+                )
                 st.sidebar.success("✅ Record updated!")
-                patch_collection_docs("supplies", [doc_id])
                 st.rerun()
             elif delete_record:
                 db.collection("supplies").document(doc_id).delete()
+                apply_collection_changes("supplies", deletes=[doc_id])
                 st.sidebar.success("🗑️ Record deleted!")
-                patch_collection_docs("supplies", [doc_id], deleted=True)
                 st.rerun()
         else:
             st.sidebar.warning("Could not find this specific record.")
@@ -1233,6 +1445,7 @@ elif input_method == "Bulk Edit (Spreadsheet)":
                     count = 0
                     pending = 0
                     changed_ids = []
+                    changed_updates = {}
                     edit_ts = datetime.now(timezone.utc).replace(tzinfo=None)
                     for idx in edited_df.index:
                         doc_id = bulk_df.loc[idx, "doc_id"]
@@ -1262,6 +1475,7 @@ elif input_method == "Bulk Edit (Spreadsheet)":
                             update_data["Record Updated At"] = edit_ts
                             batch.update(db.collection("supplies").document(doc_id), update_data)
                             changed_ids.append(doc_id)
+                            changed_updates[str(doc_id)] = dict(update_data)
                             pending += 1
                             if pending >= 400:
                                 batch.commit()
@@ -1269,10 +1483,11 @@ elif input_method == "Bulk Edit (Spreadsheet)":
                                 pending = 0
                     if pending:
                         batch.commit()
+                    if changed_updates:
+                        apply_collection_changes("supplies", updates=changed_updates)
                     st.success(
                         f"✅ Successfully updated {len(changed_ids)} of {count} records in the database!"
                     )
-                    patch_collection_docs("supplies", changed_ids)
                     st.rerun()
         else:
             st.warning("No records found for this date.")
@@ -1420,6 +1635,8 @@ elif input_method == "Upload Excel File":
                     unchanged_rows = 0
                     used_docs = set()
                     stale_docs = set()
+                    pending_updates = {}
+                    pending_inserts = []
                     total_rows = len(temp_df)
                     progress_bar = st.sidebar.progress(0.0)
                     batch = db.batch()
@@ -1486,6 +1703,7 @@ elif input_method == "Upload Excel File":
                                     batch.update(
                                         db.collection("supplies").document(target_id), payload
                                     )
+                                    pending_updates[target_id] = dict(payload)
                                 existing[row["__key__"]] = doc_id
                             else:
                                 row_stale = [
@@ -1501,6 +1719,7 @@ elif input_method == "Upload Excel File":
                                     record.update(cpd_change_payload(0.0, uploaded_cpd, "Upload Excel File"))
                                 batch.set(ref, record)
                                 used_docs.add(str(ref.id))
+                                pending_inserts.append((str(ref.id), dict(record)))
                                 existing[row["__key__"]] = ref.id
                                 existing_by_day.setdefault(same_day_key, []).append(ref.id)
                                 new_rows += 1
@@ -1523,6 +1742,12 @@ elif input_method == "Upload Excel File":
                                     db.collection("supplies").document(stale_id)
                                 )
                             delete_batch.commit()
+                    apply_collection_changes(
+                        "supplies",
+                        updates=pending_updates,
+                        inserts=pending_inserts,
+                        deletes=stale_docs,
+                    )
                     st.sidebar.success(
                         f"✅ Processed {count} rows: {new_rows} new, "
                         f"{count - new_rows - unchanged_rows} updated, "
@@ -1542,7 +1767,6 @@ elif input_method == "Upload Excel File":
                     if skipped:
                         st.sidebar.warning(f"⚠️ Skipped {skipped} rows with no Site ID or an unparseable Supply Date.")
                     del st.session_state["file_to_upload"]
-                    invalidate_collection("supplies")
                     st.rerun()
                 except Exception as e:
                     st.sidebar.error(f"❌ Upload failed: {e}")
@@ -1587,7 +1811,7 @@ if st.session_state.role == "Admin":
                     if not waybill_no or not truck_no:
                         st.sidebar.error("Waybill Number and Truck Number are required.")
                     else:
-                        db.collection("waybills").add({
+                        waybill_record = {
                             "Waybill Number": str(waybill_no).strip(),
                             "Truck Number": str(truck_no).strip(),
                             "Driver Name": str(driver_name).strip(),
@@ -1601,9 +1825,13 @@ if st.session_state.role == "Admin":
                             "Mapped Sites": int(mapped_sites),
                             "Supplied Sites": int(supplied_sites),
                             "Added By": st.session_state.role,
-                        })
+                        }
+                        waybill_ref = db.collection("waybills").document()
+                        waybill_ref.set(waybill_record)
+                        apply_collection_changes(
+                            "waybills", inserts=[(str(waybill_ref.id), waybill_record)]
+                        )
                         st.sidebar.success("✅ Waybill saved successfully!")
-                        invalidate_collection("waybills")
                         st.rerun()
 
     elif waybill_action == VIEW_WAYBILL_OPTION:
@@ -1665,10 +1893,14 @@ if st.session_state.role == "Admin":
                         batch = db.batch()
                         pending = 0
                 batch.commit()
+                store = _snapshot_store()
+                store[name] = {"df": pd.DataFrame(), "loaded_at": time.time()}
+                try:
+                    _write_collection_snapshot(name, pd.DataFrame())
+                except Exception:
+                    pass
             st.success(f"All databases cleared! ({total} documents deleted)")
             st.session_state.confirm_clear = False
-            invalidate_collection("supplies")
-            invalidate_collection("waybills")
             st.rerun()
 
 # ---------- 6. CONSUMPTION MODEL ----------
@@ -2624,27 +2856,42 @@ def render_cpd_validation_queue():
                     batch = db.batch()
                     doc_ref = db.collection("supplies").document(str(selected_row["doc_id"]))
                     if save_correction:
+                        previous_cpd = selected_row["Updated CPD"]
                         changed = add_cpd_update_to_batch(
-                            batch, selected_row["doc_id"], selected_row["Updated CPD"], corrected_cpd,
+                            batch, selected_row["doc_id"], previous_cpd, corrected_cpd,
                             "Validation Queue Correction", validation_note,
                         )
                         if not changed:
-                            batch.update(doc_ref, {
+                            validation_payload = {
                                 "CPD Review Status": CPD_QUEUE_PENDING,
                                 "CPD Validation Note": validation_note,
-                            })
+                            }
+                            batch.update(doc_ref, validation_payload)
+                        else:
+                            validation_payload = cpd_change_payload(
+                                previous_cpd, corrected_cpd,
+                                "Validation Queue Correction", validation_note,
+                            )
                         batch.commit()
+                        apply_collection_changes(
+                            "supplies",
+                            updates={str(selected_row["doc_id"]): validation_payload},
+                        )
                         st.success("✅ Correction saved and returned to Pending review.")
                     else:
-                        batch.update(doc_ref, {
+                        checked_payload = {
                             "CPD Review Status": CPD_QUEUE_CHECKED,
                             "CPD Checked At": datetime.now(timezone.utc).replace(tzinfo=None),
                             "CPD Checked By": str(st.session_state.get("role", "Admin")),
                             "CPD Validation Note": validation_note,
-                        })
+                        }
+                        batch.update(doc_ref, checked_payload)
                         batch.commit()
+                        apply_collection_changes(
+                            "supplies",
+                            updates={str(selected_row["doc_id"]): checked_payload},
+                        )
                         st.success("✅ CPD update marked as checked.")
-                    patch_collection_docs("supplies", [selected_row["doc_id"]])
                     st.rerun()
                 except Exception as e:
                     st.error(f"Could not save the validation action: {e}")
