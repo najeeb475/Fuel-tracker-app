@@ -43,7 +43,7 @@ VARIANCE_LABELS = {
 }
 
 COOKIE_TTL_SECONDS = 30 * 24 * 60 * 60
-APP_VERSION = "2026-12-15 delivery-level duplicate fix: same site + cycle + supply number is one delivery across dates; newest wins in math, upload and manual entry replace and delete old-dated duplicates"
+APP_VERSION = "2026-12-15 delivery-level duplicate fix (same site + cycle + supply number is one delivery across dates; newest wins, upload and manual entry replace/delete old-dated duplicates); CPD History shows New CPD Calculated Date; CPD Validation Queue removed"
 LITRES_PER_MT = 1960  # 1 Metric Ton of fuel = 1,960 litres
 CPD_QUEUE_PENDING = "Pending"
 CPD_QUEUE_CHECKED = "Checked"
@@ -322,51 +322,6 @@ def add_cpd_update_to_batch(batch, doc_id, previous_cpd, new_cpd, source, note="
         cpd_change_payload(previous, updated, source, note),
     )
     return True
-
-
-def build_cpd_validation_queue(base_df, update_date=None, cycle_label=None, include_checked=True):
-    if base_df.empty or "CPD Updated At" not in base_df.columns:
-        return pd.DataFrame()
-
-    queue = base_df.copy()
-    queue["CPD Updated At"] = to_date_column(queue["CPD Updated At"])
-    queue = queue[queue["CPD Updated At"].notna()].copy()
-    if update_date is not None:
-        wanted_day = pd.Timestamp(update_date).date()
-        queue = queue[queue["CPD Updated At"].dt.date == wanted_day].copy()
-    if cycle_label:
-        if "Supply Cycle" not in queue.columns:
-            queue["Supply Cycle"], _ = supply_cycle_parts(
-                get_col(queue, "Supply Date"), get_col(queue, "Type of supply")
-            )
-        queue = queue[queue["Supply Cycle"] == cycle_label].copy()
-    if not include_checked:
-        queue = queue[queue.get("CPD Review Status", CPD_QUEUE_PENDING) != CPD_QUEUE_CHECKED].copy()
-    if queue.empty:
-        return pd.DataFrame()
-
-    queue["Review Status"] = get_col(queue, "CPD Review Status", CPD_QUEUE_PENDING).fillna(CPD_QUEUE_PENDING)
-    queue["CPD Validation Queue"] = np.where(
-        queue["Review Status"] == CPD_QUEUE_CHECKED, CPD_QUEUE_CHECKED, CPD_QUEUE_PENDING
-    )
-    queue["Previous CPD"] = pd.to_numeric(get_col(queue, "CPD Previous Value", 0.0), errors="coerce").fillna(0.0)
-    queue["Updated CPD"] = pd.to_numeric(get_col(queue, "Approved CPD", 0.0), errors="coerce").fillna(0.0)
-    queue["CPD Change"] = queue["Updated CPD"] - queue["Previous CPD"]
-    queue["Queue Date"] = queue["CPD Updated At"].dt.normalize()
-    queue["Updated At"] = queue["CPD Updated At"]
-    queue["Update Source"] = get_col(queue, "CPD Update Source", "").fillna("")
-    queue["Updated By"] = get_col(queue, "CPD Updated By", "").fillna("")
-    queue["Validation Note"] = get_col(queue, "CPD Validation Note", "").fillna("")
-
-    columns = [
-        "CPD Validation Queue", "Queue Date", "Updated At", "Site ID", "Region", "Cluster", "Zones",
-        "Supply Cycle", "Supply Date", "Previous CPD", "Updated CPD", "CPD Change",
-        "Update Source", "Updated By", "Review Status", "Validation Note", "doc_id",
-    ]
-    queue = queue[[c for c in columns if c in queue.columns]].sort_values(
-        ["Site ID", "Supply Date"], kind="stable"
-    )
-    return queue.reset_index(drop=True)
 
 
 def get_col(df, name, fill=np.nan):
@@ -1288,7 +1243,7 @@ elif input_method == "Update Site CPD":
                         apply_collection_changes("supplies", updates=changed_updates)
                         st.sidebar.success(
                             f"✅ Updated {cpd_site} to {new_site_cpd:,.2f} L/day "
-                            f"in {changed} record(s). Added to the validation queue."
+                            f"in {changed} record(s)."
                         )
                     else:
                         st.sidebar.info("That CPD is already set for the selected record(s).")
@@ -1403,8 +1358,7 @@ elif input_method == "Upload Approved CPDs":
                     if changed_updates:
                         apply_collection_changes("supplies", updates=changed_updates)
                     st.sidebar.success(
-                        f"✅ Updated {changed_sites} site(s) and {changed_records} supply record(s). "
-                        "Changes are available in the CPD Validation Queue."
+                        f"✅ Updated {changed_sites} site(s) and {changed_records} supply record(s)."
                     )
                     if duplicate_sites:
                         st.sidebar.info(f"ℹ️ Kept the last row for {duplicate_sites} duplicate Site ID(s).")
@@ -2224,8 +2178,12 @@ def prepare_cpd_supply_history(df):
     if df.empty:
         return pd.DataFrame()
     out = df.copy()
-    if "CPD Validation Queue" not in out.columns and "CPD Review Status" in out.columns:
-        out["CPD Validation Queue"] = out["CPD Review Status"].fillna("")
+    if "CPD Updated At" in out.columns:
+        out["New CPD Calculated Date"] = (
+            to_date_column(out["CPD Updated At"]).dt.strftime("%Y-%m-%d").fillna("")
+        )
+    else:
+        out["New CPD Calculated Date"] = ""
     out = out.rename(columns={
         "doc_id": "Supply Record ID",
         "Prev_Supply_Date": "Previous Supply Date",
@@ -2239,7 +2197,7 @@ def prepare_cpd_supply_history(df):
         "Supply Date", "Previous Supply Date", "Days Since Previous Supply", "Type of supply",
         "Total QTY Supplied", "Total QTY Supplied (MT)", "Total_Consumed",
         "CPD Calculated (This Supply)", "Approved CPD", "Approved CPD Used", "CPD Variance",
-        "Variance Status", "CPD Not Calculated Because", "Reading Check", "CPD Validation Queue",
+        "Variance Status", "CPD Not Calculated Because", "Reading Check", "New CPD Calculated Date",
     ]
     out = out[[column for column in columns if column in out.columns]]
     sort_columns = [column for column in ("Site ID", "Supply Date") if column in out.columns]
@@ -2259,16 +2217,16 @@ def prepare_cpd_supply_history(df):
 def prepare_cpd_history_report(df):
     """One row per site, with each supply cycle as its own side-by-side block.
 
-    Every block keeps its calculated supply CPDs and validation status. The
-    average and approved CPD are reported for the latest cycle, and the latest
-    CPD and variance for the latest two cycles only, so the export stays
-    focused on the cycles currently being evaluated. Values never cross
-    blocks, so Oct, Nov and Dec are never averaged together.
+    Every block keeps its calculated supply CPDs and the date the new CPD was
+    calculated. The average and approved CPD are reported for the latest cycle,
+    and the latest CPD and variance for the latest two cycles only, so the
+    export stays focused on the cycles currently being evaluated. Values never
+    cross blocks, so Oct, Nov and Dec are never averaged together.
     """
     identity_columns = ["Site ID", "Region", "Cluster", "Zones"]
     cycle_summary_labels = [
         "Avg CPD", "Latest CPD", "Approved CPD", "CPD Variance",
-        "Variance vs Approved %", "High Variance Flag", "CPD Validation Queue",
+        "Variance vs Approved %", "High Variance Flag", "New CPD Calculated Date",
     ]
 
     def block_headings(cycle_label):
@@ -2378,25 +2336,21 @@ def prepare_cpd_history_report(df):
         np.where(can_compare, "🟢 OK", ""),
     )
 
-    status_values = (
-        out["CPD Review Status"]
-        if "CPD Review Status" in out.columns
-        else pd.Series("", index=out.index, dtype=object)
+    cpd_updated_at = (
+        to_date_column(out["CPD Updated At"])
+        if "CPD Updated At" in out.columns
+        else pd.Series(pd.NaT, index=out.index, dtype="datetime64[ns]")
     )
-    status_values = status_values.fillna("").astype(str).str.strip()
-
-    def group_status(values):
-        if (values == CPD_QUEUE_PENDING).any():
-            return CPD_QUEUE_PENDING
-        if (values == CPD_QUEUE_CHECKED).any():
-            return CPD_QUEUE_CHECKED
-        return ""
-
-    rollup["CPD Validation Queue"] = (
-        out.assign(_status=status_values)
-        .groupby(group_keys)["_status"]
-        .apply(group_status)
+    newest_cpd_date = (
+        out.assign(_cpd_updated=cpd_updated_at)
+        .dropna(subset=["_cpd_updated"])
+        .sort_values(group_keys + ["_cpd_updated"], kind="stable")
+        .groupby(group_keys, sort=False)
+        .tail(1)
+        .set_index(group_keys)["_cpd_updated"]
+        .dt.strftime("%Y-%m-%d")
     )
+    rollup["New CPD Calculated Date"] = newest_cpd_date
 
     identity = (
         out.sort_values(["Site ID", "Supply Date"], kind="stable")
@@ -2441,9 +2395,11 @@ def prepare_cpd_history_report(df):
         blocks.append(pd.concat(pieces, axis=1))
 
     report = identity.join(pd.concat(blocks, axis=1)).sort_index()
-    queue_columns = [c for c in report.columns if str(c).startswith("CPD Validation Queue (")]
-    if queue_columns:
-        report[queue_columns] = report[queue_columns].fillna("")
+    date_columns = [
+        c for c in report.columns if str(c).startswith("New CPD Calculated Date (")
+    ]
+    if date_columns:
+        report[date_columns] = report[date_columns].fillna("")
     block_columns = [c for block in blocks for c in block.columns]
     data_columns = [c for c in identity_columns if c != "Site ID"] + block_columns
     return report.reindex(columns=data_columns).reset_index()
@@ -2635,7 +2591,7 @@ def prepare_all_cycle_supply_export(df, is_admin):
     source = add_supply_total_columns(df)
     drop_cols = [
         "_status_key", "__cycle_sort__", "doc_id", "CPD Variance", "Variance Status",
-        "CPD Validation Queue", "CPD Review Status",
+        "CPD Review Status",
     ]
     if not is_admin:
         # Team downloads must not expose the Admin-only CPD audit fields.
@@ -2873,165 +2829,12 @@ def cohort_comparison(sites_df, recent_days):
     return pd.DataFrame(rows)
 
 
-def render_cpd_validation_queue():
-    st.subheader("✅ CPD Validation Queue")
-    st.caption(
-        "Newly changed approved CPDs appear here on the day they are updated. "
-        "Review the previous and updated values, enter a correction or note, then mark the item as checked."
-    )
-    if df_math.empty:
-        st.info("No supply records are available.")
-        return
-
-    control_col1, control_col2, control_col3 = st.columns(3)
-    with control_col1:
-        queue_date = st.date_input("Updates made on", value=date.today(), key="cpd_queue_date")
-    with control_col2:
-        queue_cycle_options = ["All cycles"] + cycle_options
-        queue_cycle_choice = st.selectbox(
-            "Supply cycle", queue_cycle_options,
-            index=queue_cycle_options.index(latest_cycle) if latest_cycle in queue_cycle_options else 0,
-            key="cpd_queue_cycle",
-        )
-    with control_col3:
-        include_checked = st.checkbox("Show checked items", value=True, key="cpd_queue_show_checked")
-
-    queue_cycle = None if queue_cycle_choice == "All cycles" else queue_cycle_choice
-    queue_df = build_cpd_validation_queue(
-        df_math, update_date=queue_date, cycle_label=queue_cycle, include_checked=include_checked
-    )
-    st.session_state["cpd_queue_export_date"] = queue_date
-    st.session_state["cpd_queue_export_cycle"] = queue_cycle
-
-    if queue_df.empty:
-        st.info(f"No CPD updates found for {queue_date} with the selected filters.")
-    else:
-        pending_count = int((queue_df["CPD Validation Queue"] == CPD_QUEUE_PENDING).sum())
-        checked_count = int((queue_df["CPD Validation Queue"] == CPD_QUEUE_CHECKED).sum())
-        metric_col1, metric_col2, metric_col3 = st.columns(3)
-        metric_col1.metric("Updated Records", len(queue_df))
-        metric_col2.metric("Pending Review", pending_count)
-        metric_col3.metric("Checked", checked_count)
-
-        display_cols = [
-            "CPD Validation Queue", "Updated At", "Site ID", "Supply Cycle", "Supply Date",
-            "Previous CPD", "Updated CPD", "CPD Change", "Update Source", "Updated By", "Validation Note",
-        ]
-        queue_view = fmt_date_cols(
-            queue_df[[c for c in display_cols if c in queue_df.columns]],
-            ["Updated At", "Supply Date"],
-        ).copy()
-        for cname in ["Previous CPD", "Updated CPD", "CPD Change"]:
-            if cname in queue_view.columns:
-                queue_view[cname] = queue_view[cname].round(2)
-        st.dataframe(queue_view, use_container_width=True, hide_index=True)
-
-        selection_labels = []
-        for _, row in queue_df.iterrows():
-            supply_day = pd.Timestamp(row["Supply Date"]).strftime("%Y-%m-%d") if pd.notnull(row.get("Supply Date")) else "No date"
-            selection_labels.append(
-                f"{row['Site ID']} | {supply_day} | {row['Updated CPD']:.2f} L/day | {row['CPD Validation Queue']}"
-            )
-        selected_index = st.selectbox(
-            "Select an update to review", range(len(queue_df)), format_func=lambda i: selection_labels[i]
-        )
-        selected_row = queue_df.iloc[selected_index]
-        with st.form("cpd_validation_review_form"):
-            st.markdown(
-                f"**Site:** {selected_row['Site ID']}  \n"
-                f"**Previous CPD:** {selected_row['Previous CPD']:.2f}  \n"
-                f"**Updated CPD:** {selected_row['Updated CPD']:.2f}  \n"
-                f"**Source:** {selected_row['Update Source']}"
-            )
-            corrected_cpd = st.number_input(
-                "Corrected Approved CPD", value=float(selected_row["Updated CPD"]),
-                min_value=0.0, format="%.2f",
-            )
-            validation_note = st.text_input(
-                "Validation note", value=str(selected_row["Validation Note"] or "")
-            )
-            action_col1, action_col2 = st.columns(2)
-            with action_col1:
-                save_correction = st.form_submit_button("💾 Save Correction", type="primary")
-            with action_col2:
-                mark_checked = st.form_submit_button("✅ Mark as Checked")
-
-        if save_correction or mark_checked:
-            if not db:
-                st.error("Database not connected.")
-            elif save_correction and corrected_cpd <= 0:
-                st.error("Corrected Approved CPD must be greater than zero.")
-            else:
-                try:
-                    batch = db.batch()
-                    doc_ref = db.collection("supplies").document(str(selected_row["doc_id"]))
-                    if save_correction:
-                        previous_cpd = selected_row["Updated CPD"]
-                        changed = add_cpd_update_to_batch(
-                            batch, selected_row["doc_id"], previous_cpd, corrected_cpd,
-                            "Validation Queue Correction", validation_note,
-                        )
-                        if not changed:
-                            validation_payload = {
-                                "CPD Review Status": CPD_QUEUE_PENDING,
-                                "CPD Validation Note": validation_note,
-                            }
-                            batch.update(doc_ref, validation_payload)
-                        else:
-                            validation_payload = cpd_change_payload(
-                                previous_cpd, corrected_cpd,
-                                "Validation Queue Correction", validation_note,
-                            )
-                        batch.commit()
-                        apply_collection_changes(
-                            "supplies",
-                            updates={str(selected_row["doc_id"]): validation_payload},
-                        )
-                        st.success("✅ Correction saved and returned to Pending review.")
-                    else:
-                        checked_payload = {
-                            "CPD Review Status": CPD_QUEUE_CHECKED,
-                            "CPD Checked At": datetime.now(timezone.utc).replace(tzinfo=None),
-                            "CPD Checked By": str(st.session_state.get("role", "Admin")),
-                            "CPD Validation Note": validation_note,
-                        }
-                        batch.update(doc_ref, checked_payload)
-                        batch.commit()
-                        apply_collection_changes(
-                            "supplies",
-                            updates={str(selected_row["doc_id"]): checked_payload},
-                        )
-                        st.success("✅ CPD update marked as checked.")
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"Could not save the validation action: {e}")
-
-    queue_export = fmt_date_cols(
-        queue_df.rename(columns={"doc_id": "Supply Record ID"}).drop(columns=["doc_id"], errors="ignore"),
-        ["Queue Date", "Updated At", "Supply Date"],
-    )
-    if queue_export.empty:
-        queue_export = pd.DataFrame(columns=[
-            "CPD Validation Queue", "Queue Date", "Updated At", "Site ID", "Supply Cycle",
-            "Supply Date", "Previous CPD", "Updated CPD", "CPD Change", "Update Source",
-            "Updated By", "Review Status", "Validation Note", "Supply Record ID",
-        ])
-    queue_output = io.BytesIO()
-    queue_export.to_excel(queue_output, index=False, sheet_name="CPD Validation Queue", engine="openpyxl")
-    st.download_button(
-        "📥 Download CPD Validation Queue (.xlsx)",
-        data=queue_output.getvalue(),
-        file_name=f"cpd_validation_queue_{queue_date}.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    )
-
-
 # ---------- 7. DASHBOARD LOGIC ----------
 role = st.session_state.role
 is_admin = role == "Admin"
 
-current_dashboard_tab, total_dashboard_tab, validation_tab = st.tabs(
-    ["📊 Current Cycle Dashboard", "📈 All Cycles Total", "✅ CPD Validation Queue"]
+current_dashboard_tab, total_dashboard_tab = st.tabs(
+    ["📊 Current Cycle Dashboard", "📈 All Cycles Total"]
 )
 with current_dashboard_tab:
     if not df_math.empty:
@@ -3673,7 +3476,7 @@ with current_dashboard_tab:
                         "uses the previous reading even when it belongs to an earlier cycle. 'CPD History' "
                         "has one row per site with this cycle as its own column block: the cycle's "
                         "calculated supply CPDs, average, latest CPD, approved CPD, variance (flagged "
-                        "above 10 L/day) and validation status. "
+                        "above 10 L/day) and the date the new CPD was calculated. "
                         "'Early Resupply (<7 Days)' flags a delivery less than 7 days after the "
                         "previous one when that supply left more than 2,000 L in the tanks and "
                         "either the last two CPDs differ by more than 40 L/day or the tanks held "
@@ -3693,7 +3496,7 @@ with current_dashboard_tab:
                     )
                 drop_cols = [
                     "_status_key", "__cycle_sort__", "doc_id", "CPD Variance", "Variance Status",
-                    "CPD Validation Queue", "CPD Review Status",
+                    "CPD Review Status",
                 ]
                 if not is_admin:
                     drop_cols.extend(
@@ -4070,7 +3873,7 @@ with total_dashboard_tab:
                 st.subheader("📋 Admin CPD History — Every Supply")
                 st.caption(
                     "One row per supply across all selected cycles, including the calculated CPD, "
-                    "approved CPD, variance, variance status and validation status."
+                    "approved CPD, variance, variance status and the date the new CPD was calculated."
                 )
                 total_cpd_history = prepare_cpd_supply_history(total_filtered)
                 if total_cpd_history.empty:
@@ -4186,9 +3989,3 @@ with total_dashboard_tab:
                 file_name=f"all_cycle_supplies_{total_start_date}_to_{total_end_date}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
-
-with validation_tab:
-    if is_admin:
-        render_cpd_validation_queue()
-    else:
-        st.info("CPD validation and approval are available to Admin users.")
